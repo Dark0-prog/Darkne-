@@ -1,0 +1,10 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+startCommand = "python bot.py"
+restartPolicyType = "ALWAYS"
+# Exactly one Telegram long-polling worker; avoid old/new deployment overlap.
+numReplicas = 1
+overlapSeconds = 0

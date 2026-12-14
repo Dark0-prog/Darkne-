@@ -1,0 +1,213 @@
+"""Local Shop — standalone Telegram storefront, single polling process on Railway."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import re
+
+from dotenv import load_dotenv
+from telegram import BotCommand, ReplyKeyboardMarkup, Update
+from telegram.error import BadRequest, Conflict, Forbidden, RetryAfter
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+
+from db import DB, now
+from instance_lock import single_poller
+from shop import Shop, ShopError
+from ui import HOME, SUPPORT, UI, b, esc, send_payload
+
+load_dotenv()
+log=logging.getLogger('localshop')
+
+
+def ids(raw):
+    result=[]
+    for token in re.split(r'[,;\s]+',raw.strip()):
+        if token:
+            value=int(token)
+            if value<=0: raise ValueError('ADMIN_IDS must contain positive Telegram user IDs')
+            result.append(value)
+    return list(dict.fromkeys(result))
+
+
+class Runtime:
+    def __init__(self,shop):
+        self.s,self.d=shop,shop.db
+        self.ui=UI(shop)
+        self.task=None
+
+    async def gate(self,u,ctx):
+        if not u.effective_chat or u.effective_chat.type!='private' or not u.effective_user:
+            return False
+        person=u.effective_user
+        self.s.touch(person.id,person.full_name,person.username)
+        self.s.expire()
+        if u.callback_query:
+            try: await u.callback_query.answer()
+            except BadRequest: pass
+        is_support=(u.callback_query and u.callback_query.data=='support') or (u.message and u.message.text==SUPPORT)
+        if is_support: return True
+        user=self.s.user(person.id)
+        if user['blocked'] and person.id!=self.s.owner:
+            await self.ui.show(u,'⛔ دسترسی شما مسدود شده است. برای پیگیری با پشتیبانی تماس بگیرید.')
+            return False
+        if self.s.staff(person.id): return True
+        missing=[]
+        for channel in self.d.all('SELECT * FROM channels'):
+            try:
+                member=await ctx.bot.get_chat_member(channel['id'],person.id)
+                if member.status not in ('member','administrator','creator') and not (member.status=='restricted' and getattr(member,'is_member',False)):
+                    missing.append(channel)
+            except Exception:
+                log.warning('membership check unavailable channel=%s',channel['id'])
+                await self.ui.show(u,'⚠️ بررسی عضویت فعلاً ممکن نیست؛ با پشتیبانی تماس بگیرید یا دوباره امتحان کنید.',[[b('🔄 تلاش دوباره','check_member')]])
+                return False
+        if missing:
+            from telegram import InlineKeyboardButton
+            rows=[[InlineKeyboardButton('📢 '+c['title'],url=c['url'],style='success')] for c in missing]
+            rows.append([b('✅ عضو شدم؛ بررسی کن','check_member')])
+            await self.ui.show(u,'📢 برای استفاده از فروشگاه، ابتدا عضو کانال‌های زیر شوید.',rows)
+            return False
+        return True
+
+    async def handle(self,u:Update,ctx:ContextTypes.DEFAULT_TYPE):
+        try:
+            if not await self.gate(u,ctx): return
+            if u.callback_query: return await self.ui.callback(u,ctx)
+            text=u.effective_message.text or ''
+            if text==SUPPORT:
+                support=self.s.support(u.effective_user.id)
+                return await self.ui.show(u,'💬 پشتیبانی: '+('@'+esc(support) if support else 'هنوز توسط مالک تنظیم نشده است.'))
+            if text in (HOME,'/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
+                await u.effective_message.reply_text('از منو استفاده کنید. در تمام مراحل می‌توانید به پشتیبانی مراجعه کنید.',reply_markup=ReplyKeyboardMarkup([[HOME,SUPPORT]],resize_keyboard=True,is_persistent=True))
+                return await self.ui.home(u,ctx)
+            deep=re.fullmatch(r'/(case|order|deposit)_(\d+)(?:@\w+)?',text)
+            if deep:
+                kind,rid=deep[1],int(deep[2])
+                if kind=='case': return await self.ui.case(u,rid)
+                if kind=='order': return await self.ui.order(u,rid)
+                return await self.ui.deposit_view(u,rid)
+            return await self.ui.input(u,ctx)
+        except ShopError as exc:
+            await self.ui.show(u,'⚠️ '+esc(exc))
+        except (Forbidden,BadRequest):
+            log.warning('Telegram rejected an operation; uid=%s',u.effective_user.id if u.effective_user else None)
+            if u.effective_message:
+                with contextlib.suppress(Exception):
+                    await self.ui.show(u,'⚠️ تلگرام این عملیات را نپذیرفت. نوع فایل، دسترسی ربات به کانال یا آیدی را بررسی کنید و دوباره تلاش کنید.')
+        except Exception:
+            # Do not log request objects, documents, gift codes, bank receipts or bot tokens.
+            log.exception('Handler failed uid=%s',u.effective_user.id if u.effective_user else None)
+            if u.effective_message:
+                with contextlib.suppress(Exception):
+                    await self.ui.show(u,'⚠️ انجام عملیات با مشکل مواجه شد. وضعیت سفارش را بررسی کنید و با پشتیبانی تماس بگیرید.')
+
+    async def startup(self,app):
+        # A crash while sending cannot prove whether Telegram delivered the message.
+        with self.d.tx():
+            self.d.run("UPDATE deliveries SET status='uncertain' WHERE status='sending'")
+            self.d.run("UPDATE notifications SET status='pending' WHERE status='sending'")
+            self.d.run("UPDATE broadcast_targets SET status='failed' WHERE status='sending'")
+            for row in self.d.all("SELECT id FROM deliveries WHERE status='uncertain'"):
+                self.s.notify(self.s.owner,f'⚠️ وضعیت ارسال #{row["id"]} نامشخص است؛ از گزارش مالک، سفارش مربوطه را بررسی کنید.',f'uncertain-start:{row["id"]}')
+        await app.bot.set_my_commands([BotCommand('start','منوی اصلی'),BotCommand('menu','نمایش منو'),BotCommand('cancel','خروج از مرحلهٔ جاری')])
+        self.task=asyncio.create_task(self.worker(app.bot),name='shop-worker')
+
+    async def stop(self,app):
+        if self.task:
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError): await self.task
+
+    async def shutdown(self,app):
+        self.d.close()
+
+    async def worker(self,bot):
+        import json
+        while True:
+            try:
+                self.s.expire()
+                delivery=self.d.one("SELECT d.*,l.order_id,o.user_id,l.title FROM deliveries d JOIN order_lines l ON l.id=d.line_id JOIN orders o ON o.id=l.order_id WHERE d.status='pending' AND o.status='paid' ORDER BY d.id LIMIT 1")
+                if delivery:
+                    did=delivery['id']
+                    self.d.run("UPDATE deliveries SET status='sending' WHERE id=? AND status='pending'",did)
+                    try:
+                        msg=await send_payload(bot,delivery['user_id'],json.loads(delivery['payload']),prefix=f'🎁 تحویل سفارش #{delivery["order_id"]} — {delivery["title"]}')
+                        self.s.delivery_sent(did,msg.message_id)
+                    except RetryAfter as exc:
+                        self.d.run("UPDATE deliveries SET status='pending' WHERE id=?",did)
+                        delay=exc.retry_after.total_seconds() if hasattr(exc.retry_after,'total_seconds') else exc.retry_after
+                        await asyncio.sleep(min(float(delay)+1,60))
+                    except Exception:
+                        self.d.run("UPDATE deliveries SET status='uncertain' WHERE id=?",did)
+                        self.s.notify(self.s.owner,f'⚠️ ارسال #{did} سفارش #{delivery["order_id"]} نامشخص است. /order_{delivery["order_id"]}',f'uncertain:{did}')
+                notice=self.d.one("SELECT * FROM notifications WHERE status='pending' AND next_attempt<=? ORDER BY id LIMIT 1",now())
+                if notice:
+                    self.d.run("UPDATE notifications SET status='sending' WHERE id=?",notice['id'])
+                    try:
+                        await bot.send_message(notice['recipient'],notice['text'])
+                        self.d.run("UPDATE notifications SET status='sent' WHERE id=?",notice['id'])
+                    except Forbidden:
+                        self.d.run("UPDATE notifications SET status='failed' WHERE id=?",notice['id'])
+                    except Exception:
+                        tries=notice['attempts']+1
+                        self.d.run('UPDATE notifications SET status=?,attempts=?,next_attempt=? WHERE id=?', 'failed' if tries>=10 else 'pending',tries,now()+min(2**tries*5,3600),notice['id'])
+                target=self.d.one("SELECT t.*,b.payload FROM broadcast_targets t JOIN broadcasts b ON b.id=t.broadcast_id JOIN users u ON u.id=t.user_id WHERE t.status='pending' AND u.blocked=0 ORDER BY t.broadcast_id,t.user_id LIMIT 1")
+                if target:
+                    bid,uid=target['broadcast_id'],target['user_id']
+                    self.d.run("UPDATE broadcast_targets SET status='sending' WHERE broadcast_id=? AND user_id=?",bid,uid)
+                    try:
+                        await send_payload(bot,uid,json.loads(target['payload']))
+                        self.d.run("UPDATE broadcast_targets SET status='sent' WHERE broadcast_id=? AND user_id=?",bid,uid)
+                    except RetryAfter as exc:
+                        self.d.run("UPDATE broadcast_targets SET status='pending' WHERE broadcast_id=? AND user_id=?",bid,uid)
+                        delay=exc.retry_after.total_seconds() if hasattr(exc.retry_after,'total_seconds') else exc.retry_after
+                        await asyncio.sleep(min(float(delay)+1,60))
+                    except Exception:
+                        self.d.run("UPDATE broadcast_targets SET status='failed' WHERE broadcast_id=? AND user_id=?",bid,uid)
+                await asyncio.sleep(0.15 if delivery or notice or target else 3)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception('Background worker failed')
+                await asyncio.sleep(3)
+
+
+def build_app(token,shop,request=None):
+    rt=Runtime(shop)
+    builder=(Application.builder().token(token).concurrent_updates(False)
+             .post_init(rt.startup).post_stop(rt.stop).post_shutdown(rt.shutdown))
+    if request is not None:
+        builder=builder.request(request).get_updates_request(request)
+    app=builder.build()
+    app.bot_data['runtime']=rt
+    app.add_handler(CallbackQueryHandler(rt.handle))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE,rt.handle))
+    async def error(update,ctx):
+        if isinstance(ctx.error,Conflict):
+            log.error('Another process is polling with this Telegram token. Keep exactly one replica/service.')
+        else:
+            log.error('Telegram update processing error: %s',type(ctx.error).__name__)
+    app.add_error_handler(error)
+    return app
+
+
+def main():
+    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    logging.getLogger('httpcore').setLevel(logging.WARNING)
+    token=os.getenv('TELEGRAM_BOT_TOKEN','').strip()
+    owner=int(os.getenv('OWNER_ID','0') or '0')
+    if not token or owner<=0:
+        raise SystemExit('TELEGRAM_BOT_TOKEN و OWNER_ID را در Variables تنظیم کنید.')
+    path=os.getenv('DB_PATH','data/localshop.db')
+    if os.name=='posix': os.umask(0o077)
+    with single_poller(path):
+        db=DB(path)
+        shop=Shop(db,owner,ids(os.getenv('ADMIN_IDS','')))
+        shop.touch(owner,'مالک')
+        build_app(token,shop).run_polling(allowed_updates=['message','callback_query'],drop_pending_updates=False)
+
+
+if __name__=='__main__':
+    main()
