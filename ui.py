@@ -67,6 +67,17 @@ def payload(message):
 
 async def send_payload(bot, chat_id, data, prefix=''):
     text = data.get('text','')
+    if data.get('custom'):
+        from telegram import MessageEntity
+        from telegram.error import BadRequest
+        if prefix: await bot.send_message(chat_id,prefix)
+        entities=[MessageEntity.de_json(e,bot) for e in data['custom']]
+        try:
+            if data['kind']=='text': return await bot.send_message(chat_id,text,entities=entities)
+            send=bot.send_photo if data['kind']=='photo' else bot.send_document
+            return await send(chat_id,data['file_id'],caption=text,caption_entities=entities)
+        except BadRequest:
+            prefix=''
     if data['kind'] == 'text':
         combined=(prefix+'\n'+text).strip()
         return await bot.send_message(chat_id, combined if len(combined)<=4096 else text)
@@ -82,17 +93,38 @@ async def send_payload(bot, chat_id, data, prefix=''):
 
 class UI:
     def __init__(self, shop):
+        from ton import Ton
+        self.ton = Ton(shop)
         self.s = shop
         self.d = shop.db
 
-    async def show(self, u, text, rows=None, photo=None):
+    def support_name(self, uid):
+        value = self.s.support(uid).strip().lstrip('@')
+        if value.isascii() and value.isdigit() and len(value)<=16:
+            contact = self.s.user(int(value))
+            value = contact['username'] if contact else ''
+        if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{3,31}',value):
+            return value
+        return ''
+
+    async def support_prompt(self,u):
+        name=self.support_name(u.effective_user.id)
+        if name:
+            text=f'برای گفت‌وگو با @{name} دکمهٔ سبز پشتیبانی را بزنید.'
+        else:
+            text='نام کاربری عمومی پشتیبان در دسترس نیست.'
+            if u.effective_user.id==self.s.owner:
+                text+=' در پنل مالک ← تنظیمات فروشگاه، نام کاربری عمومی پشتیبان را جایگزین شناسهٔ عددی کنید.'
+        return await self.show(u,text,support_missing=not name)
+
+    async def show(self, u, text, rows=None, photo=None, support_missing=False):
         rows = list(rows or [])
         uid = u.effective_user.id
-        support = self.s.support(uid)
+        support = self.support_name(uid)
         foot = [b(HOME,'home')]
-        if support and re.fullmatch(r'[A-Za-z0-9_]{5,32}',support):
+        if support:
             foot.append(Button(SUPPORT,url='https://t.me/'+support,style='success'))
-        else:
+        elif not support_missing:
             foot.append(b(SUPPORT,'support','success'))
         rows.append(foot)
         markup = InlineKeyboardMarkup(rows)
@@ -130,7 +162,7 @@ class UI:
         await self.show(u,prompt,rows)
         if phone:
             await u.effective_message.reply_text('شمارهٔ حساب تلگرام خودتان را با دکمهٔ زیر ارسال کنید.',reply_markup=ReplyKeyboardMarkup(
-                [[KeyboardButton('📱 اشتراک شمارهٔ من',request_contact=True)],[HOME,SUPPORT]],resize_keyboard=True))
+                [[KeyboardButton('📱 اشتراک شمارهٔ من',request_contact=True)],[HOME]],resize_keyboard=True))
 
     async def home(self, u, ctx):
         uid = u.effective_user.id
@@ -315,6 +347,16 @@ class UI:
         for r in self.d.all('SELECT * FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 10',uid):
             text+=f'\n{r["amount"]:+,} تومان · {esc(r["note"])}'
         rows=[[b('➕ شارژ با کارت‌به‌کارت','topup','success')]]
+        try:
+            self.ton.config()
+            rows.append([b('💎 شارژ با TON','ton_start','success')])
+        except ShopError:
+            pass
+        for inv in self.d.all('SELECT * FROM ton_invoices WHERE uid=? ORDER BY issued DESC LIMIT 5',uid):
+            status='✅' if inv['txhash'] else ('⌛' if inv['deadline']<=now() else '🔎')
+            rows.append([b(f'{status} TON #{inv["id"]} · {money(inv["toman"])}',f'ton_view:{inv["id"]}')])
+        if self.d.one('SELECT 1 FROM ton_invoices WHERE uid=?',uid):
+            rows.append([b('🗃 همهٔ فاکتورهای TON','ton_list:0')])
         for dep in self.d.all('SELECT * FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 5',uid):
             if dep['status']=='draft': rows.append([b(f'ارسال رسید شارژ #{dep["id"]} · {money(dep["amount"])}',f'dep_receipt:{dep["id"]}')])
             else: text+=f'\nشارژ #{dep["id"]}: {STATUS.get(dep["status"],dep["status"])} '+esc(dep['reason'])
@@ -375,6 +417,7 @@ class UI:
     async def owner_menu(self,u):
         self.s.owner_only(u.effective_user.id)
         await self.show(u,'👑 پنل مالک',[
+            [b('🎨 شخصی‌سازی ظاهر ربات','look','success')],
             [b('🛠 راه‌اندازی / مرور تنظیمات','setup:0'),b('⚙️ تنظیمات فروشگاه','settings')],
             [b('🗂 دسته‌بندی و محصولات','manage_cat:0'),b('🪪 فرم ثبت‌نام','fields:0')],
             [b('👥 مشتریان','cases:0'),b('🧑‍💼 ادمین‌ها','admins')],
@@ -401,6 +444,7 @@ class UI:
         for key,label in labels.items():
             text+=f'\n{label}: {esc(self.d.setting(key) or "تنظیم نشده")}'
             rows.append([b('✏️ '+label,'setting:'+key)])
+        rows.append([b('💎 نرخ و فعال‌سازی TON','market_rate')])
         rows += [[b('💳 روش پرداخت پیش‌فرض','default_payment')],[b('🟢 فعال‌سازی فروشگاه' if self.d.setting('store_open')!='1' else '⏸ توقف ثبت سفارش','launch')],
                  [b('🛠 ادامهٔ راه‌اندازی','setup:1')]]
         await self.show(u,text,rows)
@@ -504,8 +548,7 @@ class UI:
         integer=lambda i=0: number(args[i])
         if action=='home': return await self.home(u,ctx)
         if action=='support':
-            support=self.s.support(uid)
-            return await self.show(u,'💬 پشتیبانی: '+('@'+esc(support) if support else 'راه ارتباطی هنوز توسط مالک تنظیم نشده است.'))
+            return await self.support_prompt(u)
         if action=='rules': return await self.show(u,'📜 '+esc(self.d.setting('rules','هنوز توضیحی ثبت نشده است.')))
         if action=='check_member': return await self.home(u,ctx)
         if action=='browse': return await self.browse(u,integer(),integer(1) if len(args)>1 else 0)
@@ -544,6 +587,25 @@ class UI:
             if not order or order['status'] not in ('awaiting_receipt','expired'): raise ShopError('امکان ارسال رسید وجود ندارد.')
             return await self.ask(u,ctx,'عکس یا فایل رسید را ارسال کنید. رسید دیرهنگام فقط برای تصمیم مالک ثبت می‌شود.',{'type':'order_receipt','id':integer()})
         if action=='wallet': return await self.wallet_view(u)
+        if action=='ton_list':
+            page=integer()
+            invoices=self.d.all('SELECT * FROM ton_invoices WHERE uid=? ORDER BY issued DESC LIMIT 11 OFFSET ?',uid,page*10)
+            rows=[[b(f'💎 {r["id"]} · {money(r["toman"])}',f'ton_view:{r["id"]}')] for r in invoices[:10]]
+            if page: rows.append([b('قبلی',f'ton_list:{page-1}')])
+            if len(invoices)>10: rows.append([b('بعدی',f'ton_list:{page+1}')])
+            return await self.show(u,'🗃 فاکتورهای TON',rows)
+        if action=='ton_start':
+            live=self.d.one('SELECT * FROM ton_invoices WHERE uid=? AND txhash IS NULL AND deadline>?',uid,now())
+            if live: return await self.ton.display(self,u,live)
+            self.ton.config()
+            if self.s.user(uid)['status']!='approved': raise ShopError('ابتدا ثبت‌نام را تکمیل کنید.')
+            return await self.ask(u,ctx,'🌟 به بخش پرداخت ارزی خوش آمدید! مبلغ شارژ را به تومان وارد کنید. برای هر حساب یک فاکتور فعال ۳۰ دقیقه‌ای صادر می‌شود.',{'type':'ton_amount'})
+        if action in ('ton_view','ton_check','ton_help'):
+            inv=self.ton.get(uid,integer())
+            if action=='ton_help':
+                return await self.show(u,'📖 در Tonkeeper فقط TON بومی شبکه اصلی را با ممو و مبلغ دقیق ارسال کنید. از کامنت رمزگذاری‌شده استفاده نکنید. پس از انتقال Payment Check را بزنید. اگر واریز با تأخیر، مبلغ متفاوت یا بدون ممو بوده، کد فاکتور و هش تراکنش را به پشتیبان بدهید. دوباره واریز نکنید.',[[b('↩️ فاکتور',f'ton_view:{integer()}')]])
+            if action=='ton_check': inv=await self.ton.check(uid,integer())
+            return await self.ton.display(self,u,inv,action=='ton_check')
         if action=='topup': return await self.ask(u,ctx,'مبلغ شارژ را به تومان وارد کنید:',{'type':'topup'})
         if action=='dep_receipt':
             dep=self.d.one("SELECT * FROM deposits WHERE id=? AND user_id=? AND status='draft'",integer(),uid)
@@ -646,12 +708,44 @@ class UI:
             return await self.show(u,'✅ تحویل در صف ارسال قرار گرفت. وضعیت را از سفارش پیگیری کنید.')
         # All remaining routes are owner-only, regardless of hidden menu buttons.
         self.s.owner_only(uid)
+        if action.startswith('look'):
+            import appearance
+            return await appearance.menu(self,u,ctx,action,args)
+        if action=='market_rate':
+            auto=self.d.setting('ton_mode')=='auto'
+            mode='خودکار' if auto else 'دستی'
+            last=self.d.setting('market_rate' if auto else 'ton_rate','0')
+            return await self.show(u,f'💎 حالت {mode}، آخرین نرخ ثبت‌شده {last} تومان\nنرخ خودکار از والکس هنگام صدور فاکتور دریافت می‌شود. در صورت نبود نرخ تازه فاکتور جدید صادر نمی‌شود. برای توقف، نرخ دستی صفر را ثبت کنید.',[[b('بررسی نرخ خودکار والکس','market_test')],[b('تنظیم دستی یا توقف','ton_rate')],[b('بازگشت','settings')]])
+        if action in ('market_test','market_on'):
+            import rates,os
+            from ton import raw
+            raw(os.getenv('TON_ADDRESS','').strip())
+            rate,source=await rates.quote(self.d,True)
+            if action=='market_on':
+                self.d.set('ton_mode','auto')
+                ctx.user_data.pop('flow',None)
+                return await self.show(u,f'✅ نرخ خودکار فعال شد. هر TON برابر {money(rate)}',[[b('تنظیمات','settings')]])
+            return await self.show(u,f'والکس • {source}\nقیمت هر TON برابر {money(rate)}\nنرخ هر فاکتور برای ۳۰ دقیقه ثابت می‌ماند.',[[b('فعال‌سازی نرخ خودکار','market_on','success')],[b('انصراف','market_rate')]])
+        if action=='ton_rate':
+            import os
+            address=esc(os.getenv('TON_ADDRESS','')[:60])
+            return await self.ask(u,ctx,f'💎 آدرس دریافت در Railway (TON_ADDRESS)\n<code>{address or "تنظیم نشده"}</code>\nنرخ فعلی {self.d.setting("ton_rate","0")} تومان\nقیمت یک TON به تومان را وارد کنید. صفر برای توقف صدور فاکتور جدید. فاکتورهای قبلی محفوظ‌اند.',{'type':'ton_rate'})
+        if action=='ton_save':
+            flow=ctx.user_data.get('flow',{})
+            if flow.get('type')!='ton_save': raise ShopError('نرخ را دوباره وارد کنید.')
+            self.d.set('ton_mode','manual')
+            self.d.set('ton_rate',flow['rate'])
+            ctx.user_data.pop('flow',None)
+            if flow['rate']: self.ton.config()
+            return await self.settings(u)
         if action=='owner': return await self.owner_menu(u)
         if action=='setup': return await self.setup(u,integer())
         if action=='settings': return await self.settings(u)
         if action=='setting':
             key=args[0]
             if key not in ('shop_name','support_username','card_number','card_holder','rules'): raise ShopError('تنظیم معتبر نیست.')
+            if key=='support_username':
+                return await self.ask(u,ctx,'نام کاربری عمومی پشتیبان را مثل @ShopSupport یا https://t.me/ShopSupport بفرستید. شناسهٔ عددی برای این قسمت مناسب نیست.',{'type':'setting','key':key})
             return await self.ask(u,ctx,'مقدار جدید را بنویسید. آیدی بدون @، شماره کارت ۱۶ رقمی و متن قوانین حداکثر ۲۰۰۰ نویسه باشد.',{'type':'setting','key':key})
         if action=='default_payment':
             return await self.show(u,'روش پرداخت پیش‌فرض ریشهٔ فروشگاه',[[b(v,'default_set:'+k)] for k,v in PAYMENTS.items() if k!='inherit'])
@@ -921,6 +1015,9 @@ class UI:
         if not flow:
             return await self.show(u,'برای ادامه از منو استفاده کنید.')
         typ=flow['type']
+        if typ=='appearance':
+            import appearance
+            return await appearance.receive(self,u,ctx)
         uid=u.effective_user.id
         message=u.effective_message
         text=(message.text or '').strip() if not skip else ''
@@ -954,6 +1051,21 @@ class UI:
             self.s.submit_order_receipt(uid,flow['id'],payload(message))
             ctx.user_data.pop('flow',None)
             return await self.order(u,flow['id'])
+        if typ=='ton_amount':
+            toman=number(text)
+            rate=None
+            if self.d.setting('ton_mode')=='auto':
+                import rates
+                rate,_=await rates.quote(self.d)
+            inv=self.ton.issue(uid,toman,rate)
+            ctx.user_data.pop('flow',None)
+            return await self.ton.display(self,u,inv)
+        if typ=='ton_rate':
+            self.s.owner_only(uid)
+            rate=number(text)
+            if not 0<=rate<=10**10: raise ShopError('نرخ نامعتبر است.')
+            ctx.user_data['flow']={'type':'ton_save','rate':rate}
+            return await self.show(u,f'نرخ هر TON برابر {money(rate)} ثبت شود؟ صفر صدور فاکتور جدید را می‌بندد.',[[b('تأیید','ton_save','success')]])
         if typ=='topup':
             did=self.s.new_deposit(uid,number(text))
             return await self.ask(u,ctx,f'مبلغ {money(number(text))} را به کارت <code>{esc(self.d.setting("card_number"))}</code> به نام {esc(self.d.setting("card_holder"))} واریز و رسید را ارسال کنید.',{'type':'deposit_receipt','id':did})
@@ -994,7 +1106,8 @@ class UI:
             if key=='shop_name' and len(text)>80: raise ShopError('نام فروشگاه حداکثر ۸۰ نویسه باشد.')
             if key=='support_username':
                 text=text.lstrip('@')
-                if not re.fullmatch(r'[A-Za-z0-9_]{5,32}',text): raise ShopError('آیدی تلگرام معتبر بدون @ وارد کنید.')
+                text=re.sub(r'^(?:https?://)?t[.]me/', '', text, flags=re.I).rstrip('/')
+                if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{3,31}',text): raise ShopError('نام کاربری عمومی تلگرام مثل @ShopSupport وارد کنید. شناسه عددی پذیرفته نمی‌شود.')
             if key=='card_number':
                 text=text.translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹','0123456789')).replace(' ','').replace('-','')
                 if not re.fullmatch(r'\d{16}',text): raise ShopError('شماره کارت باید ۱۶ رقم باشد.')
@@ -1069,7 +1182,8 @@ class UI:
             return await self.admins(u)
         if typ=='admin_username':
             text=text.lstrip('@')
-            if not re.fullmatch(r'[A-Za-z0-9_]{5,32}',text): raise ShopError('آیدی معتبر وارد کنید.')
+            text=re.sub(r'^(?:https?://)?t[.]me/', '', text, flags=re.I).rstrip('/')
+            if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{3,31}',text): raise ShopError('نام کاربری عمومی تلگرام مثل @ShopSupport وارد کنید. شناسه عددی پذیرفته نمی‌شود.')
             self.d.run('UPDATE admins SET username=? WHERE id=?',text,flow['id'])
             ctx.user_data.pop('flow',None)
             return await self.admins(u)
@@ -1088,6 +1202,8 @@ class UI:
             return await self.channels(u)
         if typ=='broadcast':
             data=payload(message)
+            entities=message.entities if message.text else message.caption_entities
+            data['custom']=[e.to_dict() for e in entities if e.type=='custom_emoji']
             await send_payload(ctx.bot,uid,data,prefix='پیش‌نمایش پیام همگانی')
             ctx.user_data['flow']={'type':'broadcast_confirm','payload':data}
             return await self.show(u,'این پیام برای تمام کاربران غیرمسدود ارسال شود؟',[[b('📣 تأیید ارسال','broadcast_confirm','success')]])

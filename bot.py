@@ -77,10 +77,9 @@ class Runtime:
             if u.callback_query: return await self.ui.callback(u,ctx)
             text=u.effective_message.text or ''
             if text==SUPPORT:
-                support=self.s.support(u.effective_user.id)
-                return await self.ui.show(u,'💬 پشتیبانی: '+('@'+esc(support) if support else 'هنوز توسط مالک تنظیم نشده است.'))
-            if text in (HOME,'/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
-                await u.effective_message.reply_text('از منو استفاده کنید. در تمام مراحل می‌توانید به پشتیبانی مراجعه کنید.',reply_markup=ReplyKeyboardMarkup([[HOME,SUPPORT]],resize_keyboard=True,is_persistent=True))
+                return await self.ui.support_prompt(u)
+            if text in (HOME,'منوی اصلی','/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
+                await u.effective_message.reply_text('از منو استفاده کنید. در تمام مراحل می‌توانید به پشتیبانی مراجعه کنید.',reply_markup=ReplyKeyboardMarkup([[HOME]],resize_keyboard=True,is_persistent=True))
                 return await self.ui.home(u,ctx)
             deep=re.fullmatch(r'/(case|order|deposit)_(\d+)(?:@\w+)?',text)
             if deep:
@@ -145,7 +144,7 @@ class Runtime:
                 if notice:
                     self.d.run("UPDATE notifications SET status='sending' WHERE id=?",notice['id'])
                     try:
-                        await bot.send_message(notice['recipient'],notice['text'])
+                        await bot.send_message(notice['recipient'],esc(notice['text']),parse_mode='HTML')
                         self.d.run("UPDATE notifications SET status='sent' WHERE id=?",notice['id'])
                     except Forbidden:
                         self.d.run("UPDATE notifications SET status='failed' WHERE id=?",notice['id'])
@@ -175,11 +174,10 @@ class Runtime:
 
 def build_app(token,shop,request=None):
     rt=Runtime(shop)
-    builder=(Application.builder().token(token).concurrent_updates(False)
-             .post_init(rt.startup).post_stop(rt.stop).post_shutdown(rt.shutdown))
-    if request is not None:
-        builder=builder.request(request).get_updates_request(request)
-    app=builder.build()
+    from appearance import StyledBot
+    kw=dict(request=request,get_updates_request=request) if request is not None else {}
+    app=(Application.builder().bot(StyledBot(shop.db,token=token,**kw)).concurrent_updates(False)
+         .post_init(rt.startup).post_stop(rt.stop).post_shutdown(rt.shutdown).build())
     app.bot_data['runtime']=rt
     app.add_handler(CallbackQueryHandler(rt.handle))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE,rt.handle))
