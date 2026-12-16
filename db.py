@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS profile_versions(
 CREATE TABLE IF NOT EXISTS cart(
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), product_id INTEGER NOT NULL REFERENCES products(id),
  variant_id INTEGER REFERENCES variants(id), qty INTEGER NOT NULL CHECK(qty BETWEEN 1 AND 100),
- method TEXT NOT NULL CHECK(method IN ('wallet','card')), answers TEXT NOT NULL DEFAULT '{}');
+ method TEXT NOT NULL CHECK(method IN ('wallet','card','ton')), answers TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS orders(
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
  status TEXT NOT NULL CHECK(status IN ('awaiting_receipt','review','paid','completed','expired','cancelled','refunded')),
@@ -52,7 +52,15 @@ CREATE TABLE IF NOT EXISTS orders(
  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
  receipt TEXT, receipt_unique TEXT UNIQUE, reason TEXT NOT NULL DEFAULT '', refund_method TEXT,
  refunded_amount INTEGER NOT NULL DEFAULT 0 CHECK(refunded_amount>=0), request_key TEXT NOT NULL UNIQUE);
-CREATE UNIQUE INDEX IF NOT EXISTS one_open_checkout ON orders(user_id) WHERE status IN ('awaiting_receipt','review');
+DROP INDEX IF EXISTS one_open_checkout;
+CREATE TABLE IF NOT EXISTS ton_parts(
+ oid INTEGER PRIMARY KEY REFERENCES orders(id), code INTEGER UNIQUE NOT NULL, total INTEGER NOT NULL,
+ received INTEGER DEFAULT 0, bank_ok INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ton_sales(
+ oid INTEGER PRIMARY KEY REFERENCES orders(id), destination TEXT NOT NULL, nano INTEGER NOT NULL,
+ memo TEXT NOT NULL, rate INTEGER NOT NULL, ref TEXT UNIQUE NOT NULL, state TEXT NOT NULL,
+ txid TEXT UNIQUE, next_check INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0);
+
 CREATE TABLE IF NOT EXISTS order_lines(
  id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
  variant_id INTEGER REFERENCES variants(id), title TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
@@ -117,6 +125,13 @@ class DB:
         self.conn.execute('PRAGMA journal_mode=WAL')
         self.conn.execute('PRAGMA busy_timeout=15000')
         self.conn.executescript(SCHEMA)
+        if "'ton'" not in self.one("SELECT sql FROM sqlite_master WHERE name='cart'")[0]:
+            with self.tx():
+                self.run('ALTER TABLE cart RENAME TO cart_previous')
+                self.run('CREATE TABLE cart('+SCHEMA.split('CREATE TABLE IF NOT EXISTS cart(')[1].split(';')[0])
+                self.run('INSERT INTO cart SELECT * FROM cart_previous')
+                self.run('DROP TABLE cart_previous')
+
         if path != ':memory:':
             os.chmod(path, 0o600)
 

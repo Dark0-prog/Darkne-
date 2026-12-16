@@ -1,5 +1,6 @@
 """Native mainnet TON wallet top-ups. No custody or signing keys."""
 import os
+from contextlib import nullcontext
 import re
 import secrets
 import binascii
@@ -98,22 +99,20 @@ class Ton:
             raise ShopError('نرخ شارژ TON فعال نیست.')
         return address, rate
 
-    def issue(self, uid, toman, live_rate=None):
+    def issue(self, uid, toman, live_rate=None, product=False, exact=None):
         user = self.s.user(uid)
         if not user or user['blocked'] or user['status'] != 'approved':
             raise ShopError('ابتدا ثبت‌نام باید تأیید شود.')
-        if not 1000 <= toman <= 10**10:
+        if not 1 <= toman <= 2**63-1 or (not product and exact is None and not 1000 <= toman <= 10**10):
             raise ShopError('مبلغ باید بین ۱۰۰۰ تا ۱۰ میلیارد تومان باشد.')
         addr, rate = self.config(live_rate)
+        if live_rate is not None:rate=live_rate
         if rate is None: raise ShopError('نرخ بازار هنوز دریافت نشده است.')
-        nano = (toman*NANO+rate-1)//rate
+        nano = exact if exact is not None else (toman*NANO+rate-1)//rate
         if nano >= 2**63:
             raise ShopError('مبلغ بسیار بزرگ است.')
         t = now()
-        with self.db.tx():
-            live = self.db.one('SELECT * FROM ton_invoices WHERE uid=? AND txhash IS NULL AND deadline>?',uid,t)
-            if live:
-                return live
+        with (nullcontext() if self.db.conn.in_transaction else self.db.tx()):
             code = 1000000+secrets.randbelow(9000000)
             while self.db.one('SELECT 1 FROM ton_invoices WHERE id=?',code):
                 code = 1000000+secrets.randbelow(9000000)
@@ -139,6 +138,17 @@ class Ton:
             if self.db.one('SELECT 1 FROM ton_invoices WHERE txhash=?',digest):
                 raise ShopError('این واریز قبلاً ثبت شده است.')
             self.db.run('UPDATE ton_invoices SET txhash=?,paid_at=? WHERE id=?',digest,int(tx['now']),code)
+            part=self.db.one('SELECT * FROM ton_parts WHERE code=?',code)
+            if part:
+                oid=part['oid']
+                order=self.db.one('SELECT * FROM orders WHERE id=?',oid)
+                if order['status'] in ('awaiting_receipt','review'):
+                    self.db.run('UPDATE ton_parts SET received=1 WHERE oid=?',oid)
+                    if not order['card_amount'] or part['bank_ok']:
+                        self.db.run("UPDATE orders SET status='paid',reason='' WHERE id=?",oid)
+                        self.s.queue_auto(oid)
+                    self.s.alert(uid,f'✅ پرداخت TON سفارش /order_{oid}',f'ton-order:{oid}')
+                    return self.get(uid,code)
             self.s.wallet(uid,row['toman'],f'ton:{code}',f'شارژ TON فاکتور {code}')
             self.s.alert(uid,f'✅ شارژ TON مشتری {uid}، فاکتور {code}، مبلغ {row["toman"]:,} تومان\n{digest}',f'ton:{code}')
             return self.get(uid,code)
@@ -163,12 +173,19 @@ class Ton:
         left = row['deadline'] - now()
         title = f'💎 <b>فاکتور شارژ با TON</b>\nکد پیگیری <code>{code}</code>\nمبلغ شارژ {row["toman"]:,} تومان'
         rows = []
-        if row['txhash']:
+        part=self.db.one('SELECT t.*,o.status FROM ton_parts t JOIN orders o ON o.id=t.oid WHERE t.code=?',code)
+        if part:
+            title=f'💎 پرداخت سفارش #{part["oid"]} • شناسه {code}\nسهم TON معادل {row["toman"]:,} تومان'
+            rows.append([b('📦 مشاهدهٔ سفارش',f'order:{part["oid"]}')])
+            if part['status'] not in ('awaiting_receipt','review'):left=0
+        if row['txhash'] and part and part['received'] and part['status']!='expired':
+            title+=f'\n✅ پرداخت TON ثبت شد. وضعیت تحویل را در سفارش ببینید.\n<code>{row["txhash"]}</code>'
+        elif row['txhash']:
             title += f'\n✅ واریز تأیید و کیف پول شارژ شد.\nشناسه تراکنش\n<code>{row["txhash"]}</code>'
         else:
             if checked:
                 title += '\n\n🔎 هنوز واریز منطبق پیدا نشد. اگر پرداخت کرده‌اید دوباره واریز نکنید.'
-            if left > 0:
+            if left > 0 and (not part or part['status'] in ('awaiting_receipt','review')):
                 title += (f'\n\n⏳ مهلت ۳۰ دقیقه • باقی‌مانده هنگام نمایش {left//60}:{left%60:02d}'
                           f'\nنرخ هر TON برابر {row["rate"]:,} تومان'
                           f'\n\n🌟 مبلغ دقیق به TON\n<code>{amount(row["nano"])}</code>'
@@ -181,5 +198,5 @@ class Ton:
             else:
                 title += '\n⌛ مهلت تمام شد. واریز جدید انجام ندهید. واریز به‌موقع را همچنان می‌توانید بررسی کنید.'
             rows += [[b('🔎 Payment Check',f'ton_check:{code}','success')],[b('📖 راهنمای پرداخت ارزی',f'ton_help:{code}')]]
-        rows.append([b('↩️ بازگشت به کیف پول','wallet')])
+        rows.append([b('↩️ بازگشت به کیف پول' ,'wallet')])
         await ui.show(u,title,rows)

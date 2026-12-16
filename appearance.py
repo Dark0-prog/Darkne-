@@ -14,8 +14,9 @@ EMO=re.compile(BASE+r'\ufe0f?(?:\u200d'+BASE+r'\ufe0f?)*')
 COLORS={'primary':'🔵 آبی','success':'🟢 سبز','danger':'🔴 قرمز','default':'رنگ تلگرام'}
 FILES=('ui.py','bot.py','shop.py','ton.py','appearance.py')
 ICONS=sorted(set(x for f in FILES for x in EMO.findall(Path(__file__).with_name(f).read_text())))
-MENU={'home':'منوی اصلی','wallet':'کیف پول','browse:0':'فروشگاه','cart':'سبد خرید','orders':'سفارش‌ها',
+MENU={'manage_root':'دسته‌بندی و محصولات','home':'منوی اصلی','wallet':'کیف پول','browse:0':'فروشگاه','cart':'سبد خرید','orders':'سفارش‌ها',
       'register':'ثبت‌نام','rules':'قوانین','work':'میز کار','owner':'پنل مالک','support':'پشتیبانی',
+      'ex_buy':'خرید TON از فروشگاه','ex_none':'ممو ندارم','ex_wallet':'تأیید با کیف پول','ex_card':'تأیید با کارت','ex_sent':'ثبت هش انتقال','ex_panel':'فروش و سود TON',
       'ton_start':'شارژ TON','ton_check':'Payment Check','keeper':'Tonkeeper','topup':'شارژ بانکی',
       'manage_cat':'مدیریت دسته‌ها','cases':'پرونده‌ها','admins':'ادمین‌ها','settings':'تنظیمات',
       'setup':'راه‌اندازی','report':'گزارش','channels':'کانال‌ها','broadcast':'پیام همگانی','backup':'بکاپ',
@@ -31,6 +32,7 @@ def key_for(btn):
         if 'پشتیبانی' in btn.text: return 'support'
         return 'contact' if 'گفت‌وگو' in btn.text else 'join'
     parts=str(btn.callback_data or '').split(':')
+    if str(btn.callback_data)=='manage_cat:0':return 'manage_root'
     if parts[0] in ('browse','product') and len(parts)>1:
         return ':'.join(parts[:2])
     if parts[0] in ('setting','method','edit','payset','delivery_set','refund_method','default_set'):
@@ -46,9 +48,15 @@ def decorate(btn,config):
     item=config.get('b:'+key,{})
     old=EMO.match(btn.text)
     eid=item.get('id') or (config.get('e:'+old[0],{}).get('id') if old else None)
-    label=btn.text
+    label=btn.text.strip()
     if eid and old and (isinstance(btn,InlineKeyboardButton) or key in ('fixed','phone')):
         label=label[old.end():].strip() or label
+    if item.get('title'):
+        title=item['title']
+        if key.split(':')[0] in ('order','case','deposit','variant','unit','cart_remove','ton_view','deliver','archive','field','lineinfo','assign_set','admin','dep_receipt','orders','cases','manage_cat','manage_product','product','browse','setup','inventory','units','ton_list','receipt_history') and key!='browse:0':
+            label=title+' · '+label
+        else:
+            label=title
     color=item.get('color',config.get('c:'+str(btn.style or 'default'),{}).get('color',btn.style))
     data=btn.to_dict()
     data.update(text=label,style=None if color=='default' else color)
@@ -85,7 +93,15 @@ class StyledBot(ExtBot):
                         # Keep only generic labels; never store user-specific captions.
                         registry[key]=btn.text[:45] if ':' not in str(btn.callback_data) else (EMO.match(btn.text)[0] if EMO.match(btn.text) else '')
             if len(registry)!=initial:self.store.set('button_registry',dumps(registry))
-            if cfg: styled['reply_markup']=InlineKeyboardMarkup([[decorate(b,cfg) for b in row] for row in markup.inline_keyboard])
+            if cfg:
+                rows=[]
+                for row in markup.inline_keyboard:
+                    final=[decorate(b,cfg) for b in row]
+                    if len(final)>1 and any(len(btn.text)>18 for btn in final):
+                        rows.extend([[btn] for btn in final])
+                    else:
+                        rows.append(final)
+                styled['reply_markup']=InlineKeyboardMarkup(rows)
         elif cfg and isinstance(markup,ReplyKeyboardMarkup):
             obj=markup.to_dict()
             obj['keyboard']=[[decorate(b,cfg).to_dict() for b in row] for row in markup.keyboard]
@@ -149,6 +165,7 @@ async def menu(ui,u,ctx,action,args):
     if flow.get('type')!='appearance':raise ShopError('گزینه را دوباره از تنظیمات ظاهر انتخاب کنید.')
     draft,key=flow['draft'],flow['key']
     if action=='lookcolor' and args[0] in COLORS: draft['color']=args[0]
+    if action=='looktitleclear':draft.pop('title',None)
     if action=='lookremove': draft.clear()
     if action=='looksave':
         if draft: cfg[key]=draft
@@ -164,7 +181,10 @@ async def menu(ui,u,ctx,action,args):
     if not key.startswith('e:'):
         rows=[[b(v,'lookcolor:'+k) for k,v in list(COLORS.items())[i:i+2]] for i in (0,2)]
     color=draft.get('color','primary')
-    preview=InlineKeyboardButton('پیش‌نمایش',callback_data='lookpreview',style=None if color=='default' else color,icon_custom_emoji_id=draft.get('id'))
+    if key.startswith('b:'):
+        msg+='\nبرای تغییر عنوان، متن جدید را با حداکثر ۳۲ نویسه بفرستید. یک ایموجی پرمیوم را هم می‌توانید همراه متن یا جداگانه بفرستید.'
+        rows.append([b('حذف عنوان سفارشی','looktitleclear')])
+    preview=InlineKeyboardButton(draft.get('title','پیش‌نمایش'),callback_data='lookpreview',style=None if color=='default' else color,icon_custom_emoji_id=draft.get('id'))
     rows+=[[preview],[b('ذخیره','looksave','success'),b('پاک کردن انتخاب','lookremove','danger')],[b('بازگشت',flow['back'])]]
     await ui.show(u,msg,rows)
 
@@ -172,9 +192,17 @@ async def receive(ui,u,ctx):
     ui.s.owner_only(u.effective_user.id)
     msg=u.effective_message
     entities=[e for e in msg.entities if e.type=='custom_emoji']
-    if len(entities)!=1 or msg.parse_entity(entities[0])!=(msg.text or '').strip():
-        raise ShopError('فقط یک ایموجی سفارشی تلگرام بفرستید. استیکر یا ایموجی عادی قابل ثبت نیست.')
     flow=ctx.user_data['flow']
-    if flow['key'].startswith('c:'): raise ShopError('از دکمه‌های رنگ استفاده کنید.')
-    flow['draft']['id']=entities[0].custom_emoji_id
+    text=(msg.text or '').strip()
+    if flow['key'].startswith('c:') or not text or len(entities)>1:
+        raise ShopError('یک عنوان یا یک ایموجی پرمیوم بفرستید.')
+    if entities:
+        text=text.replace(msg.parse_entity(entities[0]),'',1).strip()
+    if text:
+        if not flow['key'].startswith('b:'):
+            raise ShopError('فقط یک ایموجی پرمیوم بفرستید.')
+        if len(text)>32 or text.startswith('/') or '\n' in text or text=='💬 پشتیبانی':
+            raise ShopError('عنوان کوتاه و تک‌خطی تا ۳۲ نویسه بفرستید.')
+        flow['draft']['title']=text
+    if entities:flow['draft']['id']=entities[0].custom_emoji_id
     await menu(ui,u,ctx,'lookpreview',[])

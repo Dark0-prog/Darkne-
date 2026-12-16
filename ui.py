@@ -1,6 +1,8 @@
 """Persian Telegram interface: customer storefront, operational staff and owner setup."""
 from __future__ import annotations
 
+import exchange
+from ton import amount as ton_amount, NANO
 import html
 import io
 import json
@@ -17,9 +19,9 @@ from shop import ShopError, number
 log = logging.getLogger(__name__)
 HOME = '🏠 منوی اصلی'
 SUPPORT = '💬 پشتیبانی'
-PAYMENTS = {'inherit':'پیروی از دستهٔ بالاتر', 'card':'فقط کارت‌به‌کارت', 'wallet':'فقط کیف پول', 'choice':'انتخاب مشتری'}
+PAYMENTS = {'ton':'فقط TON','inherit':'پیروی از دستهٔ بالاتر', 'card':'فقط کارت‌به‌کارت', 'wallet':'فقط کیف پول', 'choice':'انتخاب مشتری'}
 STATUS = {'draft':'ثبت‌نام تکمیل نشده', 'pending':'در انتظار بررسی', 'approved':'تأییدشده', 'rejected':'نیازمند اصلاح',
-          'awaiting_receipt':'منتظر رسید', 'review':'بررسی رسید', 'paid':'آمادهٔ تحویل', 'completed':'تحویل کامل',
+          'awaiting_receipt':'منتظر پرداخت', 'review':'بررسی رسید', 'paid':'آمادهٔ تحویل', 'completed':'تحویل کامل',
           'expired':'مهلت تمام شده', 'refunded':'بسته/تسویه‌شده', 'cancelled':'لغوشده'}
 KINDS = {'text':'متن', 'number':'عدد', 'phone':'اشتراک شمارهٔ تلگرام', 'photo':'عکس', 'document':'فایل', 'national':'کد ملی'}
 INVENTORY_STATUS={'available':'آماده','reserved':'رزروشده','delivered':'تحویل‌شده','retired':'خارج از فروش'}
@@ -119,6 +121,7 @@ class UI:
 
     async def show(self, u, text, rows=None, photo=None, support_missing=False):
         rows = list(rows or [])
+        rows = [part for row in rows for part in ([[button] for button in row] if len(row)>1 and sum(len(button.text) for button in row)>36 else [row])]
         uid = u.effective_user.id
         support = self.support_name(uid)
         foot = [b(HOME,'home')]
@@ -147,7 +150,9 @@ class UI:
             else:
                 await u.effective_message.reply_photo(photo,caption=text,parse_mode='HTML',reply_markup=markup)
                 return
-        if u.callback_query and not photo:
+        if u.callback_query and not photo and not u.effective_message.photo:
+            if u.effective_message.text==text and u.effective_message.reply_markup==markup:
+                return
             try:
                 await u.callback_query.edit_message_text(text,parse_mode='HTML',reply_markup=markup,disable_web_page_preview=True)
                 return
@@ -171,6 +176,8 @@ class UI:
         rows = [[b('🛍 فروشگاه','browse:0'),b('🧺 سبد خرید','cart')],
                 [b('📦 سفارش‌های من','orders:0'),b('👛 کیف پول','wallet')],
                 [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]]
+        if self.d.setting('sell_enabled')=='1':
+            rows.append([b('💎 خرید TON از فروشگاه','ex_buy','success')])
         if self.s.staff(uid):
             rows.append([b('🧑‍💼 میز کار ادمین','work','success')])
         if uid == self.s.owner:
@@ -252,7 +259,12 @@ class UI:
                 payment=self.s.payment(p)
                 if payment=='choice':
                     ctx.user_data['flow']=dict(flow,stage='payment')
-                    await self.show(u,'روش پرداخت این قلم را انتخاب کنید.',[[b('👛 کیف پول','method:wallet'),b('💳 کارت‌به‌کارت','method:card')]])
+                    choices=[[b('👛 کیف پول','method:wallet'),b('💳 کارت‌به‌کارت','method:card')]]
+                    try:
+                        self.ton.config()
+                        choices.append([b('💎 TON','method:ton')])
+                    except ShopError: pass
+                    await self.show(u,'روش پرداخت این قلم را انتخاب کنید.',choices)
                 else:
                     await self.finish_cart(u,ctx,flow,payment)
             return
@@ -263,6 +275,7 @@ class UI:
         await self.ask(u,ctx,f'📝 {esc(f["label"])}\nنوع: {KINDS[f["kind"]]} — {"اجباری" if f["required"] else "اختیاری"}{note}',flow,optional=not f['required'],phone=f['kind']=='phone')
 
     async def finish_cart(self,u,ctx,flow,method):
+        if method=='ton':self.ton.config()
         self.s.add_cart(u.effective_user.id,flow['pid'],flow['vid'],flow['qty'],method,flow['answers'])
         ctx.user_data.pop('flow',None)
         await self.show(u,'✅ محصول به سبد اضافه شد. موجودی هنگام ثبت نهایی رزرو می‌شود.',[[b('🧺 مشاهدهٔ سبد','cart'),b('🛍 ادامهٔ خرید','browse:0')]])
@@ -273,17 +286,23 @@ class UI:
         rows=[]
         text='🧺 <b>سبد خرید</b>\n'
         for item in raw:
-            rows.append([b(f'❌ حذف {item["title"]} × {item["qty"]}',f'cart_remove:{item["id"]}','danger')])
+            rows.append([b('✏️ تغییر تعداد',f'cart_qty:{item["id"]}'),b(f'❌ حذف {item["title"]} × {item["qty"]}',f'cart_remove:{item["id"]}','danger')])
         if raw:
             try:
                 lines,totals=self.s.cart_quote(uid)
                 for line in lines:
                     p,v,c=line['product'],line['variant'],line['cart']
                     title=p['title']+((' / '+v['title']) if v else '')
-                    text+=f'\n• {esc(title)} × {c["qty"]}: {money(line["price"]*c["qty"])} ({"کیف پول" if c["method"]=="wallet" else "کارت‌به‌کارت"})'
+                    text+=f'\n• {esc(title)} × {c["qty"]}: {money(line["price"]*c["qty"])} ({PAYMENTS[c["method"]].removeprefix("فقط ")})'
                 text+=f'\n\n👛 کسر از کیف پول: {money(totals["wallet"])}\n💳 مبلغ واریز: {money(totals["card"])}'
-                text+='\n\nبا ثبت نهایی، موجودی ۱۰ دقیقه رزرو و سهم کیف پول کسر می‌شود. تحویل همهٔ اقلام تا تکمیل پرداخت منتظر می‌ماند. پس از ثبت نهایی، لغو فقط با تصمیم مالک است.'
+                if totals['ton']:
+                    price,_=await exchange.rate(self.d)
+                    nano=(totals['ton']*NANO+price-1)//price
+                    text+=f'\n💎 {ton_amount(nano)} TON معادل {money(totals["ton"])} با نرخ {money(price)}\nاعتبار پیش‌فاکتور یک دقیقه است.'
+                minutes=30 if totals['ton'] else 10
+                text+=f'\n\nبا ثبت نهایی، موجودی {minutes} دقیقه رزرو و سهم کیف پول کسر می‌شود. تحویل همهٔ اقلام تا تکمیل پرداخت منتظر می‌ماند. پس از ثبت نهایی، لغو فقط با تصمیم مالک است.'
                 key=secrets.token_hex(12)
+                ctx.user_data['ton_quote']=(key,price,now()+60) if totals['ton'] else None
                 ctx.user_data['checkout_key']=key
                 ctx.user_data['checkout_fingerprint']=self.s.cart_fingerprint(uid)
                 rows.append([b('✅ ثبت نهایی سفارش',f'checkout:{key}','success')])
@@ -307,21 +326,37 @@ class UI:
         text=f'📦 <b>سفارش #{oid}</b>\nمشتری: {order["user_id"]}\nوضعیت: {STATUS[order["status"]]}\n👛 سهم کیف پول: {money(order["wallet_amount"])}\n💳 سهم کارت‌به‌کارت: {money(order["card_amount"])}'
         if order['reason']: text+='\nتوضیح: '+esc(order['reason'])
         rows=[]
+        sale=self.d.one('SELECT * FROM ton_sales WHERE oid=?',oid)
+        part=self.d.one('SELECT * FROM ton_parts WHERE oid=?',oid)
+        if sale:
+            text+=exchange.detail(sale)
+            if staff or owner:text+='\nشناسه سرویس <code>'+esc(sale['ref'])+'</code>'
+            if sale['txid']:text+='\nشناسه انتقال <code>'+esc(sale['txid'])+'</code>'
+            if order['status']=='paid':
+                state=sale['state']
+                text+='\n'+{'manual':'منتظر ارسال دستی','queued':'در صف انتقال','submitted':'در حال انتقال','unknown':'در حال استعلام، دوباره ارسال نکنید.'}[state]
+                if ((staff or owner) and state=='manual') or (owner and state=='unknown'):
+                    rows.append([b('ثبت هش انتقال انجام‌شده',f'ex_sent:{oid}')])
+        if part:
+            text+='\n💎 سهم TON '+money(part['total'])+(' ✅' if part['received'] else '')
+            if part['bank_ok']: text+='\n✅ رسید بانکی تأیید شد.'
+            if actor==order['user_id']:
+                rows.append([b('💎 فاکتور و بررسی TON',f'ton_view:{part["code"]}')])
         for line in self.d.all('SELECT * FROM order_lines WHERE order_id=?',oid):
             text+=f'\n\n• {esc(line["title"])} × {line["qty"]} — {money(line["price"]*line["qty"])}\n'+('✅ تحویل شد' if line['fulfilled'] else '⏳ منتظر تحویل')
             if staff or owner:
                 rows.append([b('📝 اطلاعات '+line['title'],f'lineinfo:{line["id"]}')])
                 if order['status']=='paid' and line['delivery']=='manual' and not line['fulfilled']:
                     rows.append([b('📤 تحویل '+line['title'],f'deliver:{line["id"]}','success')])
-        if order['status']=='awaiting_receipt':
+        if order['status']=='awaiting_receipt' and order['card_amount'] and not (part and part['bank_ok']):
             text+=f'\n\n⏱ فرصت ارسال رسید: {max(0,order["expires_at"]-now())//60} دقیقه\nشماره کارت: <code>{esc(self.d.setting("card_number"))}</code>\nبه نام: {esc(self.d.setting("card_holder"))}\nمبلغ دقیق واریز: {money(order["card_amount"])}'
             if actor==order['user_id']: rows.append([b('🧾 ارسال رسید پرداخت',f'receipt:{oid}','success')])
-        if order['status']=='expired' and not order['receipt'] and actor==order['user_id']:
+        if order['status']=='expired' and order['card_amount'] and not order['receipt'] and actor==order['user_id']:
             rows.append([b('⚠️ واریز کرده‌ام؛ ارسال رسید دیرهنگام',f'receipt:{oid}')])
         if staff or owner:
             rows.append([b('👤 پروندهٔ مشتری',f'case:{order["user_id"]}')])
             if order['receipt']: rows.append([b('🧾 دیدن رسید',f'see_receipt:o:{oid}')])
-            if order['status']=='review': rows.append([b('✅ تأیید پرداخت',f'approve_order:{oid}','success'),b('❌ رد رسید',f'reject_order:{oid}','danger')])
+            if order['status']=='review' and not (part and part['bank_ok']): rows.append([b('✅ تأیید پرداخت',f'approve_order:{oid}','success'),b('❌ رد رسید',f'reject_order:{oid}','danger')])
         if owner and order['status'] not in ('refunded','cancelled'):
             rows.append([b('↩️ لغو / تسویه و بازپرداخت',f'refund:{oid}','danger')])
         if owner:
@@ -352,9 +387,9 @@ class UI:
             rows.append([b('💎 شارژ با TON','ton_start','success')])
         except ShopError:
             pass
-        for inv in self.d.all('SELECT * FROM ton_invoices WHERE uid=? ORDER BY issued DESC LIMIT 5',uid):
+        for inv in self.d.all('SELECT i.*,p.oid FROM ton_invoices i LEFT JOIN ton_parts p ON i.id=p.code WHERE uid=? ORDER BY issued DESC LIMIT 5',uid):
             status='✅' if inv['txhash'] else ('⌛' if inv['deadline']<=now() else '🔎')
-            rows.append([b(f'{status} TON #{inv["id"]} · {money(inv["toman"])}',f'ton_view:{inv["id"]}')])
+            rows.append([b(f'{status} {"سفارش" if inv["oid"] else "شارژ"} #{inv["id"]} · {ton_amount(inv["nano"])} TON',f'ton_view:{inv["id"]}')])
         if self.d.one('SELECT 1 FROM ton_invoices WHERE uid=?',uid):
             rows.append([b('🗃 همهٔ فاکتورهای TON','ton_list:0')])
         for dep in self.d.all('SELECT * FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 5',uid):
@@ -419,7 +454,7 @@ class UI:
         await self.show(u,'👑 پنل مالک',[
             [b('🎨 شخصی‌سازی ظاهر ربات','look','success')],
             [b('🛠 راه‌اندازی / مرور تنظیمات','setup:0'),b('⚙️ تنظیمات فروشگاه','settings')],
-            [b('🗂 دسته‌بندی و محصولات','manage_cat:0'),b('🪪 فرم ثبت‌نام','fields:0')],
+            [b('🗂 دسته‌بندی و محصولات','manage_cat:0')],[b('🪪 فرم ثبت‌نام','fields:0')],
             [b('👥 مشتریان','cases:0'),b('🧑‍💼 ادمین‌ها','admins')],
             [b('📢 کانال‌های اجباری','channels'),b('📣 پیام همگانی','broadcast')],
             [b('📊 گزارش و بایگانی','report'),b('💾 دریافت بکاپ','backup')]])
@@ -444,6 +479,7 @@ class UI:
         for key,label in labels.items():
             text+=f'\n{label}: {esc(self.d.setting(key) or "تنظیم نشده")}'
             rows.append([b('✏️ '+label,'setting:'+key)])
+        rows.append([b('💎 فروش، سود و ارسال TON','ex_panel')])
         rows.append([b('💎 نرخ و فعال‌سازی TON','market_rate')])
         rows += [[b('💳 روش پرداخت پیش‌فرض','default_payment')],[b('🟢 فعال‌سازی فروشگاه' if self.d.setting('store_open')!='1' else '⏸ توقف ثبت سفارش','launch')],
                  [b('🛠 ادامهٔ راه‌اندازی','setup:1')]]
@@ -468,7 +504,7 @@ class UI:
         rows.append([b('➕ دسته / زیردسته',f'new_category:{cid}','success')])
         text='🗂 مدیریت '+esc(cat['title'] if cat else 'دسته‌های اصلی')
         if cid:
-            text+=f'\nروش پرداخت: {PAYMENTS[cat["payment"]]}\nترتیب: {cat["position"]}\nشناسهٔ دسته: {cid}\nفعال: {"بله" if cat["active"] else "خیر"}'
+            text+=f'\nروش پرداخت: {PAYMENTS[self.s.payment_option("categories",cat)]}\nترتیب: {cat["position"]}\nشناسهٔ دسته: {cid}\nفعال: {"بله" if cat["active"] else "خیر"}'
             rows.extend([[b('➕ محصول جدید',f'new_product:{cid}','success')],
                          [b('✏️ عنوان',f'edit:categories:{cid}:title'),b('↕️ ترتیب',f'edit:categories:{cid}:position')],
                          [b('💳 روش پرداخت',f'payment:categories:{cid}'),b('⏸ فعال / غیرفعال',f'toggle:categories:{cid}')],
@@ -481,7 +517,7 @@ class UI:
         self.s.owner_only(u.effective_user.id)
         p=self.d.one('SELECT * FROM products WHERE id=?',pid)
         if not p: raise ShopError('محصول پیدا نشد.')
-        text=f'🎁 <b>{esc(p["title"])}</b>\nشناسه: {pid}\n{esc(p["description"])}\nمبلغ محاسباتی: {money(p["price"])}\nعنوان قیمت: {esc(p["display_price"])}\nموجودی پایه: {p["stock"] if p["stock"] is not None else "بدون شمارش"}\nروش پرداخت: {PAYMENTS[p["payment"]]}\nتحویل: {"خودکار" if p["delivery"]=="auto" else "دستی"}\nفعال: {"بله" if p["active"] else "خیر"}\nترتیب: {p["position"]}'
+        text=f'🎁 <b>{esc(p["title"])}</b>\nشناسه: {pid}\n{esc(p["description"])}\nمبلغ محاسباتی: {money(p["price"])}\nعنوان قیمت: {esc(p["display_price"])}\nموجودی پایه: {p["stock"] if p["stock"] is not None else "بدون شمارش"}\nروش پرداخت: {PAYMENTS[self.s.payment_option("products",p)]}\nتحویل: {"خودکار" if p["delivery"]=="auto" else "دستی"}\nفعال: {"بله" if p["active"] else "خیر"}\nترتیب: {p["position"]}'
         pairs=[('title','عنوان'),('description','توضیحات'),('photo','عکس'),('price','مبلغ تومان'),('display_price','عنوان نمایشی قیمت'),('stock','موجودی پایه'),('position','ترتیب'),('category_id','انتقال به دسته')]
         rows=chunks([b('✏️ '+label,f'edit:products:{pid}:{key}') for key,label in pairs])
         rows += [[b('💳 روش پرداخت',f'payment:products:{pid}'),b('📤 روش تحویل',f'delivery_mode:{pid}')],
@@ -546,6 +582,7 @@ class UI:
         action,args=parts[0],parts[1:]
         uid=u.effective_user.id
         integer=lambda i=0: number(args[i])
+        if action.startswith('ex_'): return await exchange.callback(self,u,ctx,action,args)
         if action=='home': return await self.home(u,ctx)
         if action=='support':
             return await self.support_prompt(u)
@@ -570,6 +607,8 @@ class UI:
             if flow.get('type')!='item' or flow.get('stage')!='payment': raise ShopError('محصول را دوباره انتخاب کنید.')
             return await self.finish_cart(u,ctx,flow,args[0])
         if action=='cart': return await self.cart(u,ctx)
+        if action=='cart_qty':
+            return await self.ask(u,ctx,'تعداد جدید را از ۱ تا ۱۰۰ وارد کنید.',{'type':'cart_qty','id':integer()})
         if action=='cart_remove':
             self.d.run('DELETE FROM cart WHERE id=? AND user_id=?',integer(),uid)
             return await self.cart(u,ctx)
@@ -577,7 +616,9 @@ class UI:
             # Existing request keys are safe to replay; new ones must originate in this user's cart preview.
             prior=self.d.one('SELECT id FROM orders WHERE request_key=? AND user_id=?',args[0],uid)
             if not prior and ctx.user_data.get('checkout_key')!=args[0]: raise ShopError('سبد را دوباره باز کنید.')
-            oid=self.s.checkout(uid,args[0],expected_fingerprint=None if prior else ctx.user_data.get('checkout_fingerprint'))
+            q=ctx.user_data.get('ton_quote')
+            if not prior and q and (q[0]!=args[0] or now()>=q[2]):raise ShopError('برای نرخ تازه سبد را باز کنید.')
+            oid=self.s.checkout(uid,args[0],ton_rate=q[1] if q else None,expected_fingerprint=None if prior else ctx.user_data.get('checkout_fingerprint'))
             ctx.user_data.pop('checkout_key',None)
             return await self.order(u,oid)
         if action=='order': return await self.order(u,integer())
@@ -589,17 +630,16 @@ class UI:
         if action=='wallet': return await self.wallet_view(u)
         if action=='ton_list':
             page=integer()
-            invoices=self.d.all('SELECT * FROM ton_invoices WHERE uid=? ORDER BY issued DESC LIMIT 11 OFFSET ?',uid,page*10)
-            rows=[[b(f'💎 {r["id"]} · {money(r["toman"])}',f'ton_view:{r["id"]}')] for r in invoices[:10]]
+            invoices=self.d.all('SELECT i.*,p.oid FROM ton_invoices i LEFT JOIN ton_parts p ON i.id=p.code WHERE uid=? ORDER BY issued DESC LIMIT 11 OFFSET ?',uid,page*10)
+            rows=[[b(f'💎 {"سفارش" if r["oid"] else "شارژ"} {r["id"]} · {ton_amount(r["nano"])} TON',f'ton_view:{r["id"]}')] for r in invoices[:10]]
             if page: rows.append([b('قبلی',f'ton_list:{page-1}')])
             if len(invoices)>10: rows.append([b('بعدی',f'ton_list:{page+1}')])
             return await self.show(u,'🗃 فاکتورهای TON',rows)
         if action=='ton_start':
-            live=self.d.one('SELECT * FROM ton_invoices WHERE uid=? AND txhash IS NULL AND deadline>?',uid,now())
-            if live: return await self.ton.display(self,u,live)
             self.ton.config()
             if self.s.user(uid)['status']!='approved': raise ShopError('ابتدا ثبت‌نام را تکمیل کنید.')
-            return await self.ask(u,ctx,'🌟 به بخش پرداخت ارزی خوش آمدید! مبلغ شارژ را به تومان وارد کنید. برای هر حساب یک فاکتور فعال ۳۰ دقیقه‌ای صادر می‌شود.',{'type':'ton_amount'})
+            price,_=await exchange.rate(self.d)
+            return await self.ask(u,ctx,f'💎 نرخ هر TON برابر {price:,} تومان است. مقدار شارژ را به TON وارد کنید. حداقل ۰٫۱ TON است. هر فاکتور ۳۰ دقیقه اعتبار و مموی جداگانه دارد.',{'type':'ton_amount'})
         if action in ('ton_view','ton_check','ton_help'):
             inv=self.ton.get(uid,integer())
             if action=='ton_help':
@@ -715,17 +755,15 @@ class UI:
             auto=self.d.setting('ton_mode')=='auto'
             mode='خودکار' if auto else 'دستی'
             last=self.d.setting('market_rate' if auto else 'ton_rate','0')
-            return await self.show(u,f'💎 حالت {mode}، آخرین نرخ ثبت‌شده {last} تومان\nنرخ خودکار از والکس هنگام صدور فاکتور دریافت می‌شود. در صورت نبود نرخ تازه فاکتور جدید صادر نمی‌شود. برای توقف، نرخ دستی صفر را ثبت کنید.',[[b('بررسی نرخ خودکار والکس','market_test')],[b('تنظیم دستی یا توقف','ton_rate')],[b('بازگشت','settings')]])
+            return await self.show(u,f'💎 حالت {mode}، آخرین نرخ ثبت‌شده {last} تومان\nنرخ خودکار از نوبیتکس یا والکس هنگام صدور فاکتور دریافت می‌شود. رفتار هنگام قطعی در تنظیمات فروش و سود قابل تغییر است. برای توقف، نرخ دستی صفر را ثبت کنید.',[[b('بررسی نرخ خودکار','market_test')],[b('تنظیم دستی یا توقف','ton_rate')],[b('بازگشت','settings')]])
         if action in ('market_test','market_on'):
-            import rates,os
-            from ton import raw
-            raw(os.getenv('TON_ADDRESS','').strip())
+            import rates
             rate,source=await rates.quote(self.d,True)
             if action=='market_on':
                 self.d.set('ton_mode','auto')
                 ctx.user_data.pop('flow',None)
                 return await self.show(u,f'✅ نرخ خودکار فعال شد. هر TON برابر {money(rate)}',[[b('تنظیمات','settings')]])
-            return await self.show(u,f'والکس • {source}\nقیمت هر TON برابر {money(rate)}\nنرخ هر فاکتور برای ۳۰ دقیقه ثابت می‌ماند.',[[b('فعال‌سازی نرخ خودکار','market_on','success')],[b('انصراف','market_rate')]])
+            return await self.show(u,f'منبع • {source}\nقیمت هر TON برابر {money(rate)}\nنرخ هر فاکتور برای ۳۰ دقیقه ثابت می‌ماند.',[[b('فعال‌سازی نرخ خودکار','market_on','success')],[b('انصراف','market_rate')]])
         if action=='ton_rate':
             import os
             address=esc(os.getenv('TON_ADDRESS','')[:60])
@@ -736,7 +774,6 @@ class UI:
             self.d.set('ton_mode','manual')
             self.d.set('ton_rate',flow['rate'])
             ctx.user_data.pop('flow',None)
-            if flow['rate']: self.ton.config()
             return await self.settings(u)
         if action=='owner': return await self.owner_menu(u)
         if action=='setup': return await self.setup(u,integer())
@@ -750,7 +787,7 @@ class UI:
         if action=='default_payment':
             return await self.show(u,'روش پرداخت پیش‌فرض ریشهٔ فروشگاه',[[b(v,'default_set:'+k)] for k,v in PAYMENTS.items() if k!='inherit'])
         if action=='default_set':
-            if args[0] not in ('card','wallet','choice'): raise ShopError('روش نامعتبر است.')
+            if args[0] not in ('card','wallet','choice','ton'): raise ShopError('روش نامعتبر است.')
             self.d.set('default_payment',args[0])
             return await self.settings(u)
         if action=='launch':
@@ -790,7 +827,7 @@ class UI:
         if action=='payset':
             table=args[0]
             if table not in ('categories','products') or args[2] not in PAYMENTS: raise ShopError('تنظیم معتبر نیست.')
-            self.d.run(f'UPDATE {table} SET payment=? WHERE id=?',args[2],integer(1))
+            self.d.set(f'pay_{table}_{integer(1)}',args[2])
             return await self.after_edit(u,table,integer(1))
         if action=='delivery_mode':
             return await self.show(u,'روش تحویل محصول\nدر سفارش‌های قبلی روش ثبت‌شده تغییر نمی‌کند.',[[b('👤 دستی توسط مسئول سفارش',f'delivery_set:{integer()}:manual')],[b('🔐 خودکار از موجودی ازقبل ثبت‌شده',f'delivery_set:{integer()}:auto')]])
@@ -1021,6 +1058,7 @@ class UI:
         uid=u.effective_user.id
         message=u.effective_message
         text=(message.text or '').strip() if not skip else ''
+        if typ.startswith('ex_'): return await exchange.input_flow(self,u,ctx,flow,text)
         owner_flows={'setting','new_category','new_product','edit','new_variant','variant_price','new_field','field_kind','field_required','add_unit','bulk_units','new_admin','admin_username','channel_id','channel_title','channel_url','broadcast','broadcast_confirm','refund_amount','refund_method','refund_reason','refund_confirm','adjust','adjust_confirm'}
         if typ in owner_flows: self.s.owner_only(uid)
         if typ in ('profile','item'):
@@ -1042,6 +1080,14 @@ class UI:
                 self.d.run('INSERT INTO profiles VALUES(?,?,?) ON CONFLICT(user_id,field_id) DO UPDATE SET value=excluded.value',uid,f['id'],dumps(value))
             flow['index']+=1
             return await self.next_field(u,ctx,flow)
+        if typ=='cart_qty':
+            item=self.d.one('SELECT * FROM cart WHERE user_id=? AND id=?',uid,flow['id'])
+            if not item: raise ShopError('این قلم دیگر در سبد نیست.')
+            with self.d.tx():
+                self.d.run('DELETE FROM cart WHERE id=?',item['id'])
+                self.s.add_cart(uid,item['product_id'],item['variant_id'],number(text),item['method'],json.loads(item['answers']))
+            ctx.user_data.pop('flow',None)
+            return await self.cart(u,ctx)
         if typ=='qty':
             qty=number(text)
             if not 1<=qty<=100: raise ShopError('تعداد بین ۱ تا ۱۰۰ باشد.')
@@ -1052,12 +1098,9 @@ class UI:
             ctx.user_data.pop('flow',None)
             return await self.order(u,flow['id'])
         if typ=='ton_amount':
-            toman=number(text)
-            rate=None
-            if self.d.setting('ton_mode')=='auto':
-                import rates
-                rate,_=await rates.quote(self.d)
-            inv=self.ton.issue(uid,toman,rate)
+            n=exchange.units(text)
+            rate,_=await exchange.rate(self.d)
+            inv=self.ton.issue(uid,n*rate//NANO,rate,exact=n)
             ctx.user_data.pop('flow',None)
             return await self.ton.display(self,u,inv)
         if typ=='ton_rate':

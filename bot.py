@@ -36,6 +36,7 @@ class Runtime:
         self.s,self.d=shop,shop.db
         self.ui=UI(shop)
         self.task=None
+        self.payout_task=None
 
     async def gate(self,u,ctx):
         if not u.effective_chat or u.effective_chat.type!='private' or not u.effective_user:
@@ -54,7 +55,13 @@ class Runtime:
             return False
         if self.s.staff(person.id): return True
         missing=[]
-        for channel in self.d.all('SELECT * FROM channels'):
+        channels=self.d.all('SELECT * FROM channels')
+        stamp=tuple(c['id'] for c in channels)
+        home=(u.callback_query and u.callback_query.data=='home') or (u.message and u.message.text in (HOME,'منوی اصلی','/menu',self.fixed_title()))
+        if home and ctx.user_data.get('joined')==stamp and now()-ctx.user_data.get('joined_at',0)<30:
+            return True
+        ctx.user_data.pop('joined',None)
+        for channel in channels:
             try:
                 member=await ctx.bot.get_chat_member(channel['id'],person.id)
                 if member.status not in ('member','administrator','creator') and not (member.status=='restricted' and getattr(member,'is_member',False)):
@@ -69,7 +76,12 @@ class Runtime:
             rows.append([b('✅ عضو شدم؛ بررسی کن','check_member')])
             await self.ui.show(u,'📢 برای استفاده از فروشگاه، ابتدا عضو کانال‌های زیر شوید.',rows)
             return False
+        ctx.user_data.update(joined=stamp,joined_at=now())
         return True
+
+    def fixed_title(self):
+        from appearance import theme
+        return theme(self.d).get('b:fixed',{}).get('title',HOME)
 
     async def handle(self,u:Update,ctx:ContextTypes.DEFAULT_TYPE):
         try:
@@ -78,7 +90,9 @@ class Runtime:
             text=u.effective_message.text or ''
             if text==SUPPORT:
                 return await self.ui.support_prompt(u)
-            if text in (HOME,'منوی اصلی','/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
+            if text in (HOME,'منوی اصلی',self.fixed_title(),'/menu'):
+                return await self.ui.home(u,ctx)
+            if text in ('/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
                 await u.effective_message.reply_text('از منو استفاده کنید. در تمام مراحل می‌توانید به پشتیبانی مراجعه کنید.',reply_markup=ReplyKeyboardMarkup([[HOME]],resize_keyboard=True,is_persistent=True))
                 return await self.ui.home(u,ctx)
             deep=re.fullmatch(r'/(case|order|deposit)_(\d+)(?:@\w+)?',text)
@@ -111,9 +125,14 @@ class Runtime:
             for row in self.d.all("SELECT id FROM deliveries WHERE status='uncertain'"):
                 self.s.notify(self.s.owner,f'⚠️ وضعیت ارسال #{row["id"]} نامشخص است؛ از گزارش مالک، سفارش مربوطه را بررسی کنید.',f'uncertain-start:{row["id"]}')
         await app.bot.set_my_commands([BotCommand('start','منوی اصلی'),BotCommand('menu','نمایش منو'),BotCommand('cancel','خروج از مرحلهٔ جاری')])
+        import payouts
+        self.payout_task=asyncio.create_task(payouts.worker(self.s),name='ton-payouts')
         self.task=asyncio.create_task(self.worker(app.bot),name='shop-worker')
 
     async def stop(self,app):
+        if self.payout_task:
+            self.payout_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError): await self.payout_task
         if self.task:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError): await self.task

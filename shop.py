@@ -158,9 +158,12 @@ class Shop:
             msg = '✅ ثبت‌نام شما تأیید شد. اکنون امکان خرید دارید.' if approve else f'❌ ثبت‌نام نیاز به اصلاح دارد: {reason}'
             self.notify(uid, msg, f'profile-result:{uid}:{token_hex(8)}')
 
+    def payment_option(self,table,row):
+        return self.db.setting(f'pay_{table}_{row["id"]}',row['payment'])
+
     def payment(self, product):
-        if product['payment'] != 'inherit':
-            return product['payment']
+        if self.payment_option('products',product) != 'inherit':
+            return self.payment_option('products',product)
         cid, seen = product['category_id'], set()
         while cid is not None:
             if cid in seen:
@@ -169,8 +172,8 @@ class Shop:
             cat = self.db.one('SELECT * FROM categories WHERE id=?', cid)
             if not cat:
                 raise ShopError('دسته پیدا نشد.')
-            if cat['payment'] != 'inherit':
-                return cat['payment']
+            if self.payment_option('categories',cat) != 'inherit':
+                return self.payment_option('categories',cat)
             cid = cat['parent_id']
         return self.db.setting('default_payment', 'card')
 
@@ -216,7 +219,7 @@ class Shop:
             raise ShopError('تعداد باید بین ۱ تا ۱۰۰ باشد.')
         p, v = self.quote(pid, vid)
         allowed = self.payment(p)
-        if method not in ('wallet','card') or allowed not in (method, 'choice'):
+        if method not in ('wallet','card','ton') or allowed not in (method, 'choice'):
             raise ShopError('روش پرداخت این محصول تغییر کرده است؛ دوباره انتخاب کنید.')
         clean = self.validate_answers(self.fields(pid), answers, uid)
         available = self.available(p, v)
@@ -226,7 +229,7 @@ class Shop:
         self.db.run('INSERT INTO cart(user_id,product_id,variant_id,qty,method,answers) VALUES(?,?,?,?,?,?)', uid, pid, vid, qty, method, dumps(clean))
 
     def cart_quote(self, uid):
-        lines, totals = [], {'card': 0, 'wallet': 0}
+        lines, totals = [], {'card': 0, 'wallet': 0, 'ton':0}
         for item in self.db.all('SELECT * FROM cart WHERE user_id=? ORDER BY id', uid):
             p, v = self.quote(item['product_id'], item['variant_id'])
             if self.payment(p) not in (item['method'], 'choice'):
@@ -255,7 +258,7 @@ class Shop:
         balance = self.user(uid)['balance']
         self.db.run('INSERT INTO ledger(user_id,amount,balance_after,reference,note,created_at) VALUES(?,?,?,?,?,?)', uid, amount, balance, reference, note, now())
 
-    def checkout(self, uid, request_key, timestamp=None, expected_fingerprint=None):
+    def checkout(self, uid, request_key, timestamp=None, expected_fingerprint=None, ton_rate=None):
         timestamp = now() if timestamp is None else timestamp
         with self.db.tx():
             prior = self.db.one('SELECT * FROM orders WHERE request_key=?', request_key)
@@ -268,8 +271,6 @@ class Shop:
                 raise ShopError('ابتدا ثبت‌نام و احراز هویت شما باید تأیید شود.')
             if self.db.setting('store_open') != '1':
                 raise ShopError('فروشگاه فعلاً آمادهٔ ثبت سفارش نیست.')
-            if self.db.one("SELECT 1 FROM orders WHERE user_id=? AND status IN ('awaiting_receipt','review')", uid):
-                raise ShopError('ابتدا پرداخت سفارش قبلی را تکمیل کنید.')
             lines, totals = self.cart_quote(uid)
             if expected_fingerprint is not None and self.cart_fingerprint(uid) != expected_fingerprint:
                 raise ShopError('سبد یا قیمت‌ها تغییر کرده‌اند؛ سبد را دوباره ببینید و تأیید کنید.')
@@ -277,9 +278,13 @@ class Shop:
                 raise ShopError('شماره کارت فروشگاه هنوز تنظیم نشده است.')
             if totals['wallet'] > user['balance']:
                 raise ShopError('موجودی کیف پول کافی نیست؛ ابتدا شارژ کنید. سبد شما حفظ شده است.')
-            status = 'awaiting_receipt' if totals['card'] else 'paid'
+            status = 'awaiting_receipt' if totals['card'] or totals['ton'] else 'paid'
             oid = self.db.run('INSERT INTO orders(user_id,status,wallet_amount,card_amount,created_at,expires_at,request_key) VALUES(?,?,?,?,?,?,?)',
-                              uid, status, totals['wallet'], totals['card'], timestamp, timestamp+600, request_key).lastrowid
+                              uid, status, totals['wallet'], totals['card'], timestamp, timestamp+(1800 if totals['ton'] else 600), request_key).lastrowid
+            if totals['ton']:
+                from ton import Ton
+                inv=Ton(self).issue(uid,totals['ton'],ton_rate,product=True)
+                self.db.run('INSERT INTO ton_parts(oid,code,total) VALUES(?,?,?)',oid,inv['id'],totals['ton'])
             if totals['wallet']:
                 self.wallet(uid, -totals['wallet'], f'order-debit:{oid}', f'خرید سفارش {oid}')
             for line in lines:
@@ -321,16 +326,26 @@ class Shop:
         with self.db.tx():
             for order in self.db.all("SELECT * FROM orders WHERE status='awaiting_receipt' AND expires_at<=?", timestamp):
                 oid, uid = order['id'], order['user_id']
+                part=self.db.one('SELECT * FROM ton_parts WHERE oid=?',oid)
+                if part and part['bank_ok']:
+                    self.db.run("UPDATE orders SET status='review',reason='پرداخت بانکی تأیید شده، نیاز به بررسی سهم TON' WHERE id=?",oid)
+                    self.alert(uid,f'بررسی تسویه سهم TON /order_{oid}',f'partial:{oid}')
+                    continue
+                if part and part['received']:
+                    self.wallet(uid,part['total'],f'ton-expire:{oid}','برگشت سهم TON سفارش منقضی')
                 self.release(oid)
                 if order['wallet_amount']:
                     self.wallet(uid, order['wallet_amount'], f'order-expire:{oid}', f'برگشت خودکار سفارش منقضی {oid}')
                 self.db.run("UPDATE orders SET status='expired' WHERE id=?", oid)
-                self.notify(uid, f'⌛ مهلت سفارش #{oid} تمام شد. مبلغ کیف پول برگشت و موجودی آزاد شد. اگر واریز کرده‌اید، از صفحهٔ سفارش رسید را برای بررسی مالک ارسال کنید.', f'expired:{oid}')
+                message=f'⌛ مهلت سفارش #{oid} تمام شد. رزرو آزاد شد و سهم کسرشده از کیف پول برگشت.'
+                if part:message+=' واریز به‌موقع TON پس از تأیید به کیف پول اضافه می‌شود. از فاکتور، Payment Check را بزنید.'
+                if order['card_amount']:message+=' برای واریز بانکی دیرهنگام، رسید را از صفحه سفارش ارسال کنید.'
+                self.notify(uid,message,f'expired:{oid}')
 
     def submit_order_receipt(self, uid, oid, payload):
         with self.db.tx():
             order = self.db.one('SELECT * FROM orders WHERE id=? AND user_id=?', oid, uid)
-            if not order or order['status'] not in ('awaiting_receipt','expired'):
+            if not order or not order['card_amount'] or order['receipt'] or order['status'] not in ('awaiting_receipt','expired'):
                 raise ShopError('این سفارش امکان ارسال رسید ندارد.')
             if order['status'] == 'awaiting_receipt' and order['expires_at'] <= now():
                 raise ShopError('مهلت تمام شد؛ صفحهٔ سفارش را دوباره باز کنید و رسید دیرهنگام بفرستید.')
@@ -354,8 +369,19 @@ class Shop:
             if not order:
                 raise ShopError('سفارش پیدا نشد.')
             self.access(actor, order['user_id'])
-            if order['status'] != 'review':
+            part=self.db.one('SELECT * FROM ton_parts WHERE oid=?',oid)
+            if order['status'] != 'review' or not order['receipt'] or (part and part['bank_ok']):
                 raise ShopError('سفارش در انتظار تأیید رسید نیست.')
+            if actor==order['user_id'] and actor!=self.owner:
+                raise ShopError('نمی‌توانید رسید خودتان را تأیید کنید.')
+            if part:
+                self.db.run('UPDATE ton_parts SET bank_ok=1 WHERE oid=?',oid)
+                if not part['received']:
+                    self.db.run("UPDATE receipt_history SET outcome='approved' WHERE unique_id=?",order['receipt_unique'])
+                    self.db.run("UPDATE orders SET status='awaiting_receipt',reason='بانک تأیید شد، منتظر تأیید TON' WHERE id=?",oid)
+                    self.notify(order['user_id'],f'رسید بانکی تأیید شد. سهم TON را از /order_{oid} بررسی کنید.',f'bank-ok:{oid}')
+                    self.audit(actor,'approve_order',oid)
+                    return
             self.db.run("UPDATE orders SET status='paid',reason='' WHERE id=?", oid)
             self.db.run("UPDATE receipt_history SET outcome='approved' WHERE unique_id=?", order['receipt_unique'])
             self.queue_auto(oid)
@@ -368,11 +394,12 @@ class Shop:
             if not order:
                 raise ShopError('سفارش پیدا نشد.')
             self.access(actor, order['user_id'])
-            if order['status'] != 'review':
+            part=self.db.one('SELECT * FROM ton_parts WHERE oid=?',oid)
+            if order['status'] != 'review' or not order['receipt'] or (part and part['bank_ok']):
                 raise ShopError('رسید قبلاً بررسی شده است.')
             self.db.run("UPDATE receipt_history SET outcome='rejected' WHERE unique_id=?", order['receipt_unique'])
             # Keep both the order and stock pending the customer's correction.
-            self.db.run("UPDATE orders SET status='awaiting_receipt',receipt=NULL,receipt_unique=NULL,reason=?,expires_at=? WHERE id=?", reason, now()+600, oid)
+            self.db.run("UPDATE orders SET status='awaiting_receipt',receipt=NULL,receipt_unique=NULL,reason=?,expires_at=? WHERE id=?", reason, max(order['expires_at'],now()+600) if part else now()+600, oid)
             self.audit(actor, 'reject_receipt', oid, reason)
             self.notify(order['user_id'], f'❌ رسید سفارش #{oid} تأیید نشد: {reason}\n۱۰ دقیقه برای ارسال رسید صحیح فرصت دارید. اگر واریز کرده‌اید با پشتیبان تماس بگیرید.', f'reject-order:{oid}:{token_hex(8)}')
 
@@ -404,6 +431,7 @@ class Shop:
             if not dep:
                 raise ShopError('درخواست پیدا نشد.')
             self.access(actor, dep['user_id'])
+            if actor==dep['user_id'] and actor!=self.owner: raise ShopError('تأیید رسید خودتان مجاز نیست.')
             if dep['status'] != 'pending':
                 raise ShopError('این رسید قبلاً بررسی شده است.')
             self.db.run('UPDATE deposits SET status=?,reason=? WHERE id=?', 'approved' if approve else 'rejected', reason, did)
@@ -477,6 +505,11 @@ class Shop:
             if order['status'] == 'expired':
                 # Expiry already returned the wallet. Owner may record a late card transfer refund.
                 paid = order['card_amount'] if order['receipt'] else 0
+            sale=self.db.one('SELECT state FROM ton_sales WHERE oid=?',oid)
+            if sale and sale['state'] in ('submitted','unknown','sent'):
+                raise ShopError('ارسال TON انجام شده یا در حال بررسی است. بازپرداخت مسدود است.')
+            part=self.db.one('SELECT * FROM ton_parts WHERE oid=?',oid)
+            if part and part['received'] and order['status']!='expired': paid+=part['total']
             if amount > paid:
                 raise ShopError('مبلغ بازپرداخت از مبلغ قابل تسویه بیشتر است.')
             if method == 'wallet' and amount:

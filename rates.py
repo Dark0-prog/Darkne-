@@ -31,7 +31,7 @@ async def fetch(client, symbol):
 
 ERRORS=(ImportError,ValueError,TypeError,KeyError,OverflowError,InvalidOperation,httpx.HTTPError,TimeoutError)
 
-async def market():
+async def wallex():
     async with httpx.AsyncClient(timeout=3) as client:
         try:
             t,price = await fetch(client,'TONTMN')
@@ -42,7 +42,38 @@ async def market():
     rate=int(price.to_integral_value(rounding=ROUND_HALF_UP))
     if not 1<=rate<=10**10 or not 0<=now()-t<=300:
         raise ValueError()
-    return rate,t,source
+    return rate,t,"والکس "+source
+
+async def nobitex():
+    # The IRT order book reports prices in rial. Convert once, at the provider boundary.
+    async with httpx.AsyncClient(timeout=3) as client:
+        response=await client.get('https://api.nobitex.ir/v2/trades/TONIRT')
+        response.raise_for_status()
+        data=response.json()
+        if data['status']!='ok': raise ValueError()
+        trade=max(data['trades'],key=lambda x:int(x['time']))
+        stamp=int(trade['time'])//1000
+        rial=Decimal(str(trade['price']))
+        if not rial.is_finite() or not 10<=rial<=10**11 or not 0<=now()-stamp<=300:
+            raise ValueError()
+        return int((rial/10).to_integral_value(rounding=ROUND_HALF_UP)),stamp,'نوبیتکس TONIRT'
+
+async def market():
+    import logging
+    tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (nobitex,wallex)]
+    pending=set(tasks)
+    try:
+        while pending:
+            done,pending=await asyncio.wait(pending,return_when=asyncio.FIRST_COMPLETED)
+            for task in tasks:
+                if task not in done: continue
+                try: return task.result()
+                except ERRORS+(AttributeError,IndexError) as err:
+                    logging.getLogger('rates').warning('%s rate unavailable: %s %s',task.get_name(),type(err).__name__,getattr(getattr(err,'response',None),'status_code',''))
+        raise ValueError()
+    finally:
+        for task in pending: task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
 
 async def quote(db, force=False):
     if not force and 0<=now()-int(db.setting('last_fetch','0'))<60 and 0<=now()-int(db.setting('market_time','0'))<=300:
@@ -50,7 +81,7 @@ async def quote(db, force=False):
     try:
         rate,t,source=await asyncio.wait_for(market(),7)
     except ERRORS:
-        raise ShopError('نرخ تازهٔ TON از والکس دریافت نشد. فاکتور جدید صادر نشد. کمی بعد دوباره تلاش کنید یا با پشتیبانی تماس بگیرید.') from None
+        raise ShopError('نرخ تازهٔ TON از نوبیتکس و والکس دریافت نشد. فاکتور جدید صادر نشد. کمی بعد دوباره تلاش کنید یا با پشتیبانی تماس بگیرید.') from None
     with db.tx():
         for key,value in [('last_fetch',now()),('market_time',t),('market_rate',rate),('market_source',source)]:
             db.set(key,value)
