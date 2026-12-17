@@ -176,6 +176,8 @@ class UI:
         rows = [[b('🛍 فروشگاه','browse:0'),b('🧺 سبد خرید','cart')],
                 [b('📦 سفارش‌های من','orders:0'),b('👛 کیف پول','wallet')],
                 [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]]
+        if self.d.setting('ref_on')=='1':
+            rows.append([b('👥 دعوت از دوستان','invite')])
         if self.d.setting('sell_enabled')=='1':
             rows.append([b('💎 خرید TON از فروشگاه','ex_buy','success')])
         if self.s.staff(uid):
@@ -185,7 +187,8 @@ class UI:
             if self.d.setting('store_open') != '1':
                 rows.insert(0,[b('🛠 راه‌اندازی فروشگاه','setup:0','success')])
         status = STATUS.get(user['status'],user['status'])
-        await self.show(u,f'🛍 <b>{esc(self.d.setting("shop_name","فروشگاه"))}</b>\n\nخوش آمدید {esc(user["name"])}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows)
+        welcome=self.d.setting('welcome','خوش آمدید {name}').replace('{name}',user['name'])
+        await self.show(u,f'🛍 <b>{esc(self.d.setting("shop_name","فروشگاه"))}</b>\n\n{esc(welcome)}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows)
 
     async def browse(self, u, cid, page=0):
         parent = cid or None
@@ -329,13 +332,16 @@ class UI:
         sale=self.d.one('SELECT * FROM ton_sales WHERE oid=?',oid)
         part=self.d.one('SELECT * FROM ton_parts WHERE oid=?',oid)
         if sale:
-            text+=exchange.detail(sale)
+            wa=self.d.one('SELECT * FROM wallet_activation WHERE oid=?',oid)
+            text+=exchange.detail(sale,wa)
+            if wa and order['status']=='paid' and sale['state']=='activation' and actor==order['user_id']:
+                rows.append([b('ثبت آدرس ولت و ممو',f'wa_address:{oid}','success')])
             if staff or owner:text+='\nشناسه سرویس <code>'+esc(sale['ref'])+'</code>'
             if sale['txid']:text+='\nشناسه انتقال <code>'+esc(sale['txid'])+'</code>'
             if order['status']=='paid':
                 state=sale['state']
-                text+='\n'+{'manual':'منتظر ارسال دستی','queued':'در صف انتقال','submitted':'در حال انتقال','unknown':'در حال استعلام، دوباره ارسال نکنید.'}[state]
-                if ((staff or owner) and state=='manual') or (owner and state=='unknown'):
+                text+='\n'+{'activation':'پس از هماهنگی با مالک، آدرس و مموی ولت را ثبت کنید.','manual':'منتظر ارسال دستی','queued':'در صف انتقال','submitted':'در حال انتقال','unknown':'در حال استعلام، دوباره ارسال نکنید.'}[state]
+                if ((owner or (staff and not wa)) and state=='manual') or (owner and state=='unknown'):
                     rows.append([b('ثبت هش انتقال انجام‌شده',f'ex_sent:{oid}')])
         if part:
             text+='\n💎 سهم TON '+money(part['total'])+(' ✅' if part['received'] else '')
@@ -402,6 +408,9 @@ class UI:
         user=self.s.access(actor,uid)
         owner=actor==self.s.owner
         text=f'👤 <b>{esc(user["name"])}</b>\nشناسه: <code>{uid}</code>\nآیدی: @{esc(user["username"])}\nثبت‌نام: {STATUS[user["status"]]}\nمسئول: {user["admin_id"] or "مالک"}\nکیف پول: {money(user["balance"])}\nمسدود: {"بله" if user["blocked"] else "خیر"}'
+        if owner:
+            import referrals
+            text+='\n👥 '+referrals.summary(self.d,uid,owner=True)
         if user['reason']: text+='\nتوضیح: '+esc(user['reason'])
         rows=[[b('🪪 مشاهدهٔ اطلاعات و مدارک',f'profile_view:{uid}')],
               [b('🗃 سوابق فرم‌ها',f'profile_history:{uid}:0'),b('🧾 بایگانی رسیدها',f'receipts:{uid}:0')],
@@ -452,6 +461,7 @@ class UI:
     async def owner_menu(self,u):
         self.s.owner_only(u.effective_user.id)
         await self.show(u,'👑 پنل مالک',[
+            [b('👥 مدیریت دعوت‌ها','refpanel')],
             [b('🎨 شخصی‌سازی ظاهر ربات','look','success')],
             [b('🛠 راه‌اندازی / مرور تنظیمات','setup:0'),b('⚙️ تنظیمات فروشگاه','settings')],
             [b('🗂 دسته‌بندی و محصولات','manage_cat:0')],[b('🪪 فرم ثبت‌نام','fields:0')],
@@ -472,7 +482,7 @@ class UI:
 
     async def settings(self,u):
         self.s.owner_only(u.effective_user.id)
-        labels={'shop_name':'نام فروشگاه','support_username':'آیدی پشتیبانی عمومی / مالک','card_number':'شماره کارت واحد فروشگاه',
+        labels={'shop_name':'نام فروشگاه','welcome':'پیام خوش‌آمدگویی','support_username':'آیدی پشتیبانی عمومی / مالک','card_number':'شماره کارت واحد فروشگاه',
                 'card_holder':'نام صاحب حساب','rules':'قوانین و توضیحات فروشگاه'}
         text='⚙️ تنظیمات\n'
         rows=[]
@@ -582,7 +592,17 @@ class UI:
         action,args=parts[0],parts[1:]
         uid=u.effective_user.id
         integer=lambda i=0: number(args[i])
+        if action.startswith('wa_'):
+            import activation
+            return await activation.callback(self,u,ctx,action,args)
         if action.startswith('ex_'): return await exchange.callback(self,u,ctx,action,args)
+        if action=='invite':
+            import referrals
+            if self.d.setting('ref_on')!='1': raise ShopError('دعوت فعلاً غیرفعال است.')
+            link=f'https://t.me/{ctx.bot.username}?start=ref_{uid}'
+            from urllib.parse import quote
+            return await self.show(u,f'👥 دعوت از دوستان\n\n{link}\n\n'+referrals.summary(self.d,uid),
+                [[Button('📨 اشتراک‌گذاری لینک',url='https://t.me/share/url?url='+quote(link,safe=''))]])
         if action=='home': return await self.home(u,ctx)
         if action=='support':
             return await self.support_prompt(u)
@@ -748,6 +768,13 @@ class UI:
             return await self.show(u,'✅ تحویل در صف ارسال قرار گرفت. وضعیت را از سفارش پیگیری کنید.')
         # All remaining routes are owner-only, regardless of hidden menu buttons.
         self.s.owner_only(uid)
+        if action in ('refpanel','refenable','refstop','refpage'):
+            import referrals
+            ctx.user_data.pop('flow',None)
+            if action in ('refenable','refstop'):
+                self.d.set('ref_on',int(action=='refenable'))
+                self.s.audit(uid,action)
+            return await referrals.panel(self,u,integer() if action=='refpage' else 0)
         if action.startswith('look'):
             import appearance
             return await appearance.menu(self,u,ctx,action,args)
@@ -780,7 +807,9 @@ class UI:
         if action=='settings': return await self.settings(u)
         if action=='setting':
             key=args[0]
-            if key not in ('shop_name','support_username','card_number','card_holder','rules'): raise ShopError('تنظیم معتبر نیست.')
+            if key not in ('shop_name','support_username','card_number','card_holder','rules','welcome'): raise ShopError('تنظیم معتبر نیست.')
+            if key=='welcome':
+                return await self.ask(u,ctx,'پیام خوش‌آمدگویی را بنویسید. برای نمایش نام مشتری از {name} استفاده کنید. برای بازگرداندن متن اولیه /default بفرستید.',{'type':'setting','key':key})
             if key=='support_username':
                 return await self.ask(u,ctx,'نام کاربری عمومی پشتیبان را مثل @ShopSupport یا https://t.me/ShopSupport بفرستید. شناسهٔ عددی برای این قسمت مناسب نیست.',{'type':'setting','key':key})
             return await self.ask(u,ctx,'مقدار جدید را بنویسید. آیدی بدون @، شماره کارت ۱۶ رقمی و متن قوانین حداکثر ۲۰۰۰ نویسه باشد.',{'type':'setting','key':key})
@@ -1058,6 +1087,9 @@ class UI:
         uid=u.effective_user.id
         message=u.effective_message
         text=(message.text or '').strip() if not skip else ''
+        if typ.startswith('wa_'):
+            import activation
+            return await activation.receive(self,u,ctx,flow,text)
         if typ.startswith('ex_'): return await exchange.input_flow(self,u,ctx,flow,text)
         owner_flows={'setting','new_category','new_product','edit','new_variant','variant_price','new_field','field_kind','field_required','add_unit','bulk_units','new_admin','admin_username','channel_id','channel_title','channel_url','broadcast','broadcast_confirm','refund_amount','refund_method','refund_reason','refund_confirm','adjust','adjust_confirm'}
         if typ in owner_flows: self.s.owner_only(uid)
@@ -1146,6 +1178,9 @@ class UI:
         if typ=='setting':
             key=flow['key']
             if not text or len(text)>2000: raise ShopError('متن بین ۱ تا ۲۰۰۰ نویسه باشد.')
+            if key=='welcome':
+                if text=='/default':text='خوش آمدید {name}'
+                if len(text)>1000 or text.count('{name}')>2:raise ShopError('حداکثر ۱۰۰۰ نویسه و دو بار {name} مجاز است.')
             if key=='shop_name' and len(text)>80: raise ShopError('نام فروشگاه حداکثر ۸۰ نویسه باشد.')
             if key=='support_username':
                 text=text.lstrip('@')

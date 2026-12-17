@@ -82,6 +82,17 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     def texts(self):
         return '\n'.join(str(p.get('text',p.get('caption',''))) for _,p in self.api.calls)
 
+    async def test_referral_links_and_owner_settings(self):
+        await self.update(1,callback='refenable')
+        await self.update(10,callback='refstop')
+        await self.update(10,callback='invite')
+        self.assertIn('?start=ref_10',self.texts())
+        await self.update(55,text='/start ref_10')
+        await self.update(55,text='/start ref_1')
+        await self.update(56,text='/start ref_56')
+        await self.update(10,text='/start ref_1')
+        self.assertEqual([tuple(r) for r in self.d.all('SELECT child,parent FROM referrals')],[(55,10)])
+
     async def test_real_imports_colored_buttons_and_customer_flow(self):
         await self.update(text='/start')
         await self.update(callback='browse:0')

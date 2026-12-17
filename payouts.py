@@ -44,6 +44,7 @@ def finish(shop,oid,txid,actor=None):
         if not row:raise ShopError('سفارش قابل تحویل نیست.')
         if actor is not None:
             shop.access(actor,row['user_id'])
+            if db.one('SELECT 1 FROM wallet_activation WHERE oid=?',oid):shop.owner_only(actor)
             if actor==row['user_id'] and actor!=shop.owner:raise ShopError('تأیید سفارش خودتان مجاز نیست.')
             if row['state']!='manual' and not (actor==shop.owner and row['state']=='unknown'):
                 raise ShopError('این سفارش در صف خودکار یا در حال بررسی است.')

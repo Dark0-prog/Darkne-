@@ -247,6 +247,39 @@ class ShopTests(unittest.TestCase):
         self.assertEqual(self.d.one('SELECT status FROM inventory')['status'],'delivered')
         self.assertEqual(self.s.user(10)['balance'],1000)
 
+    def test_ton_never_rewards(self):
+        import exchange, payouts, base64, binascii
+        data=bytes([17])+bytes(33)
+        address=base64.urlsafe_b64encode(data+binascii.crc_hqx(data,0).to_bytes(2,'big')).decode()
+        self.d.set('ref_on',1)
+        self.d.set('ref_rate',250)
+        self.d.set('sell_enabled',1)
+        self.s.touch(55,inviter=11)
+        self.d.run("UPDATE users SET status='approved',balance=1000 WHERE id=55")
+        oid=exchange.purchase(self.s,55,dict(ref='sale1',until=now()+60,address=address,
+            rate=1000,nano=1000000000,method='wallet',memo=''))
+        self.d.set('ref_on',0)
+        self.d.set('ref_rate',500)
+        payouts.finish(self.s,oid,'tx-test',1)
+        self.assertEqual(self.s.user(11)['balance'],1000)
+
+    def test_referrals_never_change_balance(self):
+        self.d.set('ref_on',1)
+        self.d.set('ref_rate',500)
+        self.s.touch(55,inviter=11)
+        self.d.run("UPDATE users SET status='approved',balance=1000 WHERE id=55")
+        for i in range(2):
+            self.add(uid=55)
+            oid=self.s.checkout(55,str(i))
+            self.assertEqual(self.s.user(11)['balance'],1000)
+            lid=self.d.one('SELECT id FROM order_lines WHERE order_id=?',oid)['id']
+            self.s.manual_delivery(1,lid,{'kind':'text','text':'x'})
+            self.s.delivery_sent(self.d.one('SELECT id FROM deliveries WHERE line_id=?',lid)['id'],1)
+            self.assertFalse(self.d.one("SELECT * FROM ledger WHERE user_id=11"))
+            self.assertEqual(self.s.user(11)['balance'],1000)
+        self.s.refund(1,oid,'wallet',40,'partial')
+        self.assertEqual(self.s.user(11)['balance'],1000)
+
     def test_admin_can_only_deliver_assigned_order(self):
         self.s.assign(1,10,2)
         self.add()

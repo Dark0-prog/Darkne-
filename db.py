@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS ton_sales(
  memo TEXT NOT NULL, rate INTEGER NOT NULL, ref TEXT UNIQUE NOT NULL, state TEXT NOT NULL,
  txid TEXT UNIQUE, next_check INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0);
 
+CREATE TABLE IF NOT EXISTS wallet_activation(
+ oid INTEGER PRIMARY KEY REFERENCES ton_sales(oid),username TEXT NOT NULL,
+ fee INTEGER NOT NULL CHECK(fee>0),description TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS order_lines(
  id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
  variant_id INTEGER REFERENCES variants(id), title TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
@@ -74,6 +77,10 @@ CREATE TABLE IF NOT EXISTS inventory(
 CREATE TABLE IF NOT EXISTS deposits(
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), amount INTEGER NOT NULL CHECK(amount>0),
  status TEXT NOT NULL DEFAULT 'draft', receipt TEXT, receipt_unique TEXT UNIQUE, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS referrals(
+ child INTEGER PRIMARY KEY REFERENCES users(id), parent INTEGER NOT NULL REFERENCES users(id),
+ created_at INTEGER NOT NULL, CHECK(child<>parent));
+CREATE INDEX IF NOT EXISTS referrals_parent ON referrals(parent);
 CREATE TABLE IF NOT EXISTS ledger(
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), amount INTEGER NOT NULL,
  balance_after INTEGER NOT NULL CHECK(balance_after>=0), reference TEXT NOT NULL UNIQUE, note TEXT NOT NULL, created_at INTEGER NOT NULL);

@@ -42,7 +42,15 @@ class Shop:
     def user(self, uid):
         return self.db.one('SELECT * FROM users WHERE id=?', uid)
 
-    def touch(self, uid, name='', username=''):
+    def touch(self, uid, name='', username='', inviter=None):
+        if inviter and inviter != uid and self.db.setting('ref_on')=='1':
+            with self.db.tx():
+                new = self.user(uid) is None
+                self.touch(uid,name,username)
+                parent = self.user(inviter)
+                if new and parent and not parent['blocked']:
+                    self.db.run('INSERT INTO referrals VALUES(?,?,?)',uid,inviter,now())
+            return
         self.db.run('INSERT INTO users(id,name,username,created_at) VALUES(?,?,?,?) '
                     'ON CONFLICT(id) DO UPDATE SET name=excluded.name,username=excluded.username', uid, name, username or '', now())
         self.db.run('UPDATE admins SET username=? WHERE id=?', username or '', uid)
@@ -154,6 +162,11 @@ class Shop:
                               'approved' if approve else 'rejected', reason, uid)
             if not row.rowcount:
                 raise ShopError('این پرونده دیگر در انتظار بررسی نیست.')
+            if approve and self.db.setting('ref_on')=='1':
+                parent=self.db.one('SELECT parent FROM referrals WHERE child=?',uid)
+                if parent:
+                    import referrals
+                    referrals.invite_notice(self,parent['parent'],uid)
             self.audit(actor, 'profile_approved' if approve else 'profile_rejected', uid, reason)
             msg = '✅ ثبت‌نام شما تأیید شد. اکنون امکان خرید دارید.' if approve else f'❌ ثبت‌نام نیاز به اصلاح دارد: {reason}'
             self.notify(uid, msg, f'profile-result:{uid}:{token_hex(8)}')
@@ -386,6 +399,11 @@ class Shop:
             self.db.run("UPDATE receipt_history SET outcome='approved' WHERE unique_id=?", order['receipt_unique'])
             self.queue_auto(oid)
             self.audit(actor, 'approve_order', oid)
+            wa=self.db.one('SELECT * FROM wallet_activation WHERE oid=?',oid)
+            if wa:
+                self.notify(self.owner,f'👛 پرداخت @{wa["username"]} تأیید شد. برای فعالسازی ولت هماهنگ کنید. /order_{oid}',f'wa-paid:{oid}')
+                self.notify(order['user_id'],f'✅ پرداخت تأیید شد. پس از هماهنگی با مالک، آدرس و ممو را در /order_{oid} ثبت کنید.',f'paid:{oid}')
+                return
             self.notify(order['user_id'], f'✅ پرداخت سفارش #{oid} تأیید شد. اقلام سفارش آمادهٔ تحویل هستند.', f'paid:{oid}')
 
     def reject_order(self, actor, oid, reason):
@@ -489,6 +507,7 @@ class Shop:
                 self.db.run('UPDATE order_lines SET fulfilled=1 WHERE id=?', line['id'])
             if not self.db.one('SELECT 1 FROM order_lines WHERE order_id=? AND fulfilled=0', line['order_id']):
                 self.db.run("UPDATE orders SET status='completed' WHERE id=? AND status='paid'", line['order_id'])
+
 
     def refund(self, actor, oid, method, amount, reason):
         self.owner_only(actor)

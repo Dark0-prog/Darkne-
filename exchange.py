@@ -45,8 +45,14 @@ def purchase(shop,uid,f):
         if user['status']!='approved' or user['blocked'] or d.setting('store_open')!='1' or d.setting('sell_enabled')!='1':
             raise ShopError('فروش TON برای این حساب فعال نیست.')
         if now()>=f['until']:raise ShopError('زمان پیش‌فاکتور تمام شد. دوباره قیمت بگیرید.')
-        raw(f['address'])
+        wa=f.get('activation',False)
+        if wa:
+            import activation
+            if not user['username'] or user['username']!=f['username'] or activation.fee(d)!=(f['fee'],f['description']):
+                raise ShopError('هزینه یا نام کاربری تغییر کرده است. دوباره سفارش دهید.')
+        else:raw(f['address'])
         total=(f['rate']*f['nano']+NANO-1)//NANO
+        if wa:total+=f['fee']
         bank=f['method']=='card'
         if bank and not d.setting('card_number'):raise ShopError('کارت فروشگاه تنظیم نشده است.')
         if total>=2**63:raise ShopError('مبلغ خارج از ظرفیت عددی است.')
@@ -54,14 +60,24 @@ def purchase(shop,uid,f):
                   uid,'awaiting_receipt' if bank else 'paid',0 if bank else total,total if bank else 0,now(),now()+600,f['ref']).lastrowid
         if not bank:shop.wallet(uid,-total,'sale:'+str(oid),f'خرید TON #{oid}')
         state='queued' if d.setting('auto_send')=='1' and payouts.configured() else 'manual'
+        if wa:state='activation'
         d.run('INSERT INTO ton_sales(oid,destination,nano,memo,rate,ref,state) VALUES(?,?,?,?,?,?,?)',
               oid,f['address'],f['nano'],f['memo'],f['rate'],f['ref'],state)
-        shop.alert(uid,f'💎 خرید {amount(f["nano"])} TON توسط {uid} /order_{oid}',f'sale:{oid}')
+        if wa:
+            d.run('INSERT INTO wallet_activation VALUES(?,?,?,?)',oid,f['username'],f['fee'],f['description'])
+            status='منتظر پرداخت بانکی' if bank else 'پرداخت شد'
+            shop.notify(shop.owner,f'👛 @{f["username"]} به فعالسازی ولت تلگرام نیاز دارد.\n{amount(f["nano"])} TON + فعالسازی {f["fee"]:,} تومان\n{status} /order_{oid}',f'activation:{oid}')
+
+        else:shop.alert(uid,f'💎 خرید {amount(f["nano"])} TON توسط {uid} /order_{oid}',f'sale:{oid}')
         return oid
 
-def detail(s):
-    return (f'\n💎 مقدار خرید <code>{amount(s["nano"])}</code> TON\nآدرس دریافت\n<code>{html.escape(s["destination"])}</code>'
-            f'\nممو <code>{html.escape(s["memo"]) or "ندارد"}</code>\nنرخ فروش {s["rate"]:,} تومان')
+def detail(s,wa=None):
+    value=(s['rate']*s['nano']+NANO-1)//NANO
+    text=f'\n💎 مقدار خرید <code>{amount(s["nano"])}</code> TON\nنرخ فروش {s["rate"]:,} تومان\nقیمت TON خریداری‌شده {value:,} تومان'
+    if wa:
+        text+=f'\n👛 فعالسازی ولت تلگرام برای @{html.escape(wa["username"])}\nهزینه {html.escape(wa["description"])}، معادل {wa["fee"]:,} تومان'
+    if not s['destination']:return text+'\nآدرس و ممو پس از پرداخت و هماهنگی با مالک ثبت می‌شود. تحویل دستی است.'
+    return text+f'\nآدرس دریافت\n<code>{html.escape(s["destination"])}</code>\nممو <code>{html.escape(s["memo"]) or "ندارد"}</code>'
 
 async def panel(ui,u):
     from ui import b
@@ -70,7 +86,7 @@ async def panel(ui,u):
           f'\nنرخ دستی ذخیره‌شده {int(d.setting("ton_rate","0")):,} تومان'
           '\nدرصد مثبت دریافت، ارزش تومانی هر TON ورودی را افزایش می‌دهد. برای کاهش، عدد منفی وارد کنید.'
           '\nدرصد فروش به قیمت پایه اضافه می‌شود. کارمزد ارسال با فروشگاه است.')
-    rows=[[b('درصد سود فروش','ex_sell_bp'),b('درصد نرخ دریافت','ex_pay_bp')],
+    rows=[[b('👛 هزینه فعالسازی ولت تلگرام','wa_panel')],[b('درصد سود فروش','ex_sell_bp'),b('درصد نرخ دریافت','ex_pay_bp')],
           [b('غیرفعال کردن فروش' if d.setting('sell_enabled')=='1' else 'فعال کردن فروش TON','ex_sell_enabled')],
           [b('توقف هنگام قطع نرخ' if d.setting('fallback')=='1' else 'استفاده از نرخ دستی هنگام قطعی','ex_fallback')],
           [b('توقف ارسال خودکار' if d.setting('auto_send')=='1' else 'بررسی و فعال‌سازی ارسال خودکار','ex_auto_send')],
@@ -86,7 +102,9 @@ async def preview(ui,u,ctx,f):
     f.update(type='ex_confirm',destination=f['address'])
     ctx.user_data['flow']=f
     total=(f['nano']*f['rate']+NANO-1)//NANO
-    await ui.show(u,'🧾 فاکتور خرید TON'+detail(f)+f'\nمنبع {f["source"]}\nمبلغ نهایی <b>{total:,} تومان</b>\nاعتبار پیش‌فاکتور ۲ دقیقه است. آدرس و ممو را قبل از تأیید بررسی کنید. با انتخاب روش زیر سفارش ثبت می‌شود.',
+    wa=f if f.get('activation') else None
+    if wa:total+=f['fee']
+    await ui.show(u,'🧾 فاکتور خرید TON'+detail(f,wa)+f'\nمنبع {f["source"]}\nمبلغ نهایی <b>{total:,} تومان</b>\nاعتبار پیش‌فاکتور ۲ دقیقه است. جزئیات سفارش را قبل از تأیید بررسی کنید. با انتخاب روش زیر سفارش ثبت می‌شود.',
                   [[b('تأیید و کسر از کیف پول','ex_wallet:'+f['ref'],'success')],[b('تأیید و کارت‌به‌کارت','ex_card:'+f['ref'])],[b('انصراف','home','danger')]])
 
 async def callback(ui,u,ctx,action,args):
@@ -97,7 +115,14 @@ async def callback(ui,u,ctx,action,args):
     if action=='ex_buy':
         if d.setting('sell_enabled')!='1' or d.setting('store_open')!='1':raise ShopError('فروش TON فعال نیست.')
         if ui.s.user(uid)['status']!='approved':raise ShopError('ثبت‌نام باید تأیید شود.')
-        return await ui.ask(u,ctx,'💎 خرید TON از فروشگاه\nآدرس عمومی ولت دریافت روی شبکه اصلی TON را بفرستید (UQ یا EQ).',{'type':'ex_address'})
+        import activation
+        ctx.user_data['flow']={'type':'ex_address'}
+        rows=[]
+        text='💎 خرید TON از فروشگاه\nآدرس عمومی ولت دریافت روی شبکه اصلی TON را بفرستید (UQ یا EQ).'
+        if d.setting('activation_unit'):
+            text+='\nولت ندارید؟ هزینه فعالسازی '+activation.label(d)+'\nبا انتخاب فعالسازی، نام کاربری شما برای هماهنگی به مالک ارسال می‌شود.'
+            rows.append([b('فعالسازی ولت تلگرام','wa_request','success')])
+        return await ui.show(u,text,rows)
     if action=='ex_none' and f.get('type')=='ex_memo':
         f['memo']=''
         return await preview(ui,u,ctx,f)
