@@ -112,16 +112,19 @@ async def callback(ui,u,ctx,action,args):
     uid=u.effective_user.id
     d=ui.d
     f=ctx.user_data.get('flow',{})
-    if action=='ex_buy':
+    if action in ('ex_buy','ex_existing'):
         if d.setting('sell_enabled')!='1' or d.setting('store_open')!='1':raise ShopError('فروش TON فعال نیست.')
         if ui.s.user(uid)['status']!='approved':raise ShopError('ثبت‌نام باید تأیید شود.')
         import activation
         ctx.user_data['flow']={'type':'ex_address'}
         rows=[]
         text='💎 خرید TON از فروشگاه\nآدرس عمومی ولت دریافت روی شبکه اصلی TON را بفرستید (UQ یا EQ).'
-        if d.setting('activation_unit'):
+        if action=='ex_buy' and d.setting('activation_unit'):
+            rows.append([b('💎 ولت دارم، ادامه خرید TON','ex_existing','success')])
+            text+='\nاگر ولت دارید، مستقیم آدرس را بفرستید یا دکمهٔ ادامه خرید را بزنید. هزینهٔ فعالسازی فقط با درخواست شما اضافه می‌شود.'
             text+='\nولت ندارید؟ هزینه فعالسازی '+activation.label(d)+'\nبا انتخاب فعالسازی، نام کاربری شما برای هماهنگی به مالک ارسال می‌شود.'
-            rows.append([b('فعالسازی ولت تلگرام','wa_request','success')])
+            rows.append([b('فعالسازی ولت تلگرام','wa_request')])
+        if action=='ex_existing':rows.append([b('بازگشت','ex_buy')])
         return await ui.show(u,text,rows)
     if action=='ex_none' and f.get('type')=='ex_memo':
         f['memo']=''

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import exchange
+import stars
 from ton import amount as ton_amount, NANO
 import html
 import io
@@ -176,6 +177,8 @@ class UI:
         rows = [[b('🛍 فروشگاه','browse:0'),b('🧺 سبد خرید','cart')],
                 [b('📦 سفارش‌های من','orders:0'),b('👛 کیف پول','wallet')],
                 [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]]
+        if stars.enabled(self.d):
+            rows.append([b('⭐ '+stars.title(self.d),'star_buy','success')])
         if self.d.setting('ref_on')=='1':
             rows.append([b('👥 دعوت از دوستان','invite')])
         if self.d.setting('sell_enabled')=='1':
@@ -207,6 +210,7 @@ class UI:
         products = self.d.all('SELECT * FROM products WHERE category_id=? AND active=1 ORDER BY position,id',cid) if cid else []
         items = [b('📁 '+c['title'],f'browse:{c["id"]}') for c in categories]
         items += [b('🎁 '+p['title'],f'product:{p["id"]}') for p in products]
+        if not cid and stars.enabled(self.d):items.insert(0,b('⭐ '+stars.title(self.d),'star_buy'))
         start = page*10
         rows = chunks(items[start:start+10])
         nav=[]
@@ -288,6 +292,8 @@ class UI:
         raw=self.d.all('SELECT c.*,p.title FROM cart c JOIN products p ON p.id=c.product_id WHERE user_id=? ORDER BY c.id',uid)
         rows=[]
         text='🧺 <b>سبد خرید</b>\n'
+        requests=stars.drafts(self.d,uid)
+        text+=stars.section(self.d,requests,rows)
         for item in raw:
             rows.append([b('✏️ تغییر تعداد',f'cart_qty:{item["id"]}'),b(f'❌ حذف {item["title"]} × {item["qty"]}',f'cart_remove:{item["id"]}','danger')])
         if raw:
@@ -308,10 +314,10 @@ class UI:
                 ctx.user_data['ton_quote']=(key,price,now()+60) if totals['ton'] else None
                 ctx.user_data['checkout_key']=key
                 ctx.user_data['checkout_fingerprint']=self.s.cart_fingerprint(uid)
-                rows.append([b('✅ ثبت نهایی سفارش',f'checkout:{key}','success')])
+                rows.append([b('✅ ثبت سایر محصولات' if requests else '✅ ثبت نهایی سفارش',f'checkout:{key}','success')])
             except ShopError as e:
                 text+='\n'+esc(e)
-        else: text+='\nسبد شما خالی است.'
+        elif not requests: text+='\nسبد شما خالی است.'
         rows.append([b('🛍 ادامهٔ خرید','browse:0')])
         await self.show(u,text,rows)
 
@@ -377,10 +383,12 @@ class UI:
         orders=self.d.all('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 11 OFFSET ?',uid,page*10)
         rows=[[b(f'#{o["id"]} · {STATUS[o["status"]]}',f'order:{o["id"]}')] for o in orders[:10]]
         nav=[]
+        has_stars=actor==uid and self.d.one("SELECT 1 FROM star_requests WHERE uid=? AND status!='cart'",uid)
+        if has_stars:rows.insert(0,[b('⭐ درخواست‌های استارز من','star_mine:0')])
         if page: nav.append(b('⬅️ قبلی',f'orders:{page-1}:{uid}'))
         if len(orders)>10: nav.append(b('بعدی ➡️',f'orders:{page+1}:{uid}'))
         if nav: rows.append(nav)
-        await self.show(u,'📦 سفارش‌ها'+(' — هنوز سفارشی ندارید.' if not orders else ''),rows)
+        await self.show(u,'📦 سفارش‌ها'+(' — هنوز سفارشی ندارید.' if not orders and not has_stars else ''),rows)
 
     async def wallet_view(self,u):
         uid=u.effective_user.id
@@ -461,6 +469,7 @@ class UI:
     async def owner_menu(self,u):
         self.s.owner_only(u.effective_user.id)
         await self.show(u,'👑 پنل مالک',[
+            [b('⭐ مدیریت استارز تلگرام','star_panel')],
             [b('👥 مدیریت دعوت‌ها','refpanel')],
             [b('🎨 شخصی‌سازی ظاهر ربات','look','success')],
             [b('🛠 راه‌اندازی / مرور تنظیمات','setup:0'),b('⚙️ تنظیمات فروشگاه','settings')],
@@ -592,6 +601,7 @@ class UI:
         action,args=parts[0],parts[1:]
         uid=u.effective_user.id
         integer=lambda i=0: number(args[i])
+        if action.startswith('star_'):return await stars.callback(self,u,ctx,action,args)
         if action.startswith('wa_'):
             import activation
             return await activation.callback(self,u,ctx,action,args)
@@ -1087,6 +1097,7 @@ class UI:
         uid=u.effective_user.id
         message=u.effective_message
         text=(message.text or '').strip() if not skip else ''
+        if typ.startswith('star_'):return await stars.receive(self,u,ctx,flow,text)
         if typ.startswith('wa_'):
             import activation
             return await activation.receive(self,u,ctx,flow,text)

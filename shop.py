@@ -225,8 +225,11 @@ class Shop:
             return min(stock, n) if stock is not None else n
         return stock
 
+    def cart_size(self,uid):
+        return self.db.one("SELECT (SELECT count(*) FROM cart WHERE user_id=?) + (SELECT count(*) FROM star_requests WHERE uid=? AND status='cart')",uid,uid)[0]
+
     def add_cart(self, uid, pid, vid, qty, method, answers):
-        if self.db.one('SELECT count(*) n FROM cart WHERE user_id=?', uid)['n'] >= 12:
+        if self.cart_size(uid) >= 12:
             raise ShopError('هر سبد حداکثر ۱۲ قلم دارد؛ ابتدا سفارش فعلی را ثبت کنید.')
         if not 1 <= qty <= 100:
             raise ShopError('تعداد باید بین ۱ تا ۱۰۰ باشد.')

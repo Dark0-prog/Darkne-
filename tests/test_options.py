@@ -135,3 +135,19 @@ class Options(unittest.IsolatedAsyncioTestCase):
             await self.update(actor,callback='wa_toman')
             await self.update(actor,text='۱۰۰')
             self.assertFalse(self.d.setting('activation_unit'))
+
+    async def test_optional_wallet(self):
+        self.d.set('activation_price',20000)
+        self.d.set('activation_unit','toman')
+        for press in (True,False):
+            await self.update(callback='ex_buy')
+            if press:await self.update(callback='ex_existing')
+            await self.update(text=address)
+            await self.update(text='1')
+            await self.update(callback='ex_none')
+            ref=self.app.user_data[10]['flow']['ref']
+            await self.update(callback='ex_wallet:'+ref)
+        self.assertEqual(self.s.user(10)['balance'],98000)
+        self.assertEqual(self.d.one('SELECT count(*) FROM orders')[0],2)
+        self.assertFalse(self.d.one('SELECT * FROM wallet_activation'))
+        self.assertFalse(self.d.one("SELECT 1 FROM notifications WHERE event_key LIKE 'wa-%'"))

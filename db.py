@@ -16,6 +16,13 @@ CREATE TABLE IF NOT EXISTS users(
  balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0), blocked INTEGER NOT NULL DEFAULT 0,
  status TEXT NOT NULL DEFAULT 'draft', admin_id INTEGER REFERENCES admins(id),
  phone TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS star_requests(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL REFERENCES users(id),
+ qty INTEGER NOT NULL CHECK(qty>=50), gift TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'cart' CHECK(status IN ('cart','pending','done','cancelled')),
+ submitted INTEGER, closed INTEGER);
+CREATE INDEX IF NOT EXISTS star_user ON star_requests(uid,status,id);
+CREATE INDEX IF NOT EXISTS star_status ON star_requests(status,id);
 CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS categories(
  id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES categories(id), title TEXT NOT NULL,

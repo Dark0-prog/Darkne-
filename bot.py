@@ -42,7 +42,8 @@ class Runtime:
         if not u.effective_chat or u.effective_chat.type!='private' or not u.effective_user:
             return False
         person=u.effective_user
-        self.s.touch(person.id,person.full_name,person.username)
+        start = re.fullmatch(r'/start(?:@\w+)?\s+ref_([0-9]{1,18})', u.message.text or '') if u.message else None
+        self.s.touch(person.id,person.full_name,person.username,int(start[1]) if start else None)
         self.s.expire()
         if u.callback_query:
             try: await u.callback_query.answer()
@@ -92,12 +93,15 @@ class Runtime:
                 return await self.ui.support_prompt(u)
             if text in (HOME,'منوی اصلی',self.fixed_title(),'/menu'):
                 return await self.ui.home(u,ctx)
-            if text in ('/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
+            if re.fullmatch(r'/start(?:@\w+)?\s+\S+',text) or text in ('/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
                 await u.effective_message.reply_text('از منو استفاده کنید. در تمام مراحل می‌توانید به پشتیبانی مراجعه کنید.',reply_markup=ReplyKeyboardMarkup([[HOME]],resize_keyboard=True,is_persistent=True))
                 return await self.ui.home(u,ctx)
-            deep=re.fullmatch(r'/(case|order|deposit)_(\d+)(?:@\w+)?',text)
+            deep=re.fullmatch(r'/(case|order|deposit|stars)_(\d+)(?:@\w+)?',text)
             if deep:
                 kind,rid=deep[1],int(deep[2])
+                if kind=='stars':
+                    import stars
+                    return await stars.view(self.ui,u,rid)
                 if kind=='case': return await self.ui.case(u,rid)
                 if kind=='order': return await self.ui.order(u,rid)
                 return await self.ui.deposit_view(u,rid)
