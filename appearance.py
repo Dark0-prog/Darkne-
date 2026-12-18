@@ -17,7 +17,7 @@ ICONS=sorted(set(x for f in FILES for x in EMO.findall(Path(__file__).with_name(
 MENU={'manage_root':'دسته‌بندی و محصولات','home':'منوی اصلی','wallet':'کیف پول','browse:0':'فروشگاه','cart':'سبد خرید','orders':'سفارش‌ها',
       'register':'ثبت‌نام','rules':'قوانین','work':'میز کار','owner':'پنل مالک','support':'پشتیبانی',
       'ex_buy':'خرید TON از فروشگاه','ex_none':'ممو ندارم','ex_wallet':'تأیید با کیف پول','ex_card':'تأیید با کارت','ex_sent':'ثبت هش انتقال','ex_panel':'فروش و سود TON',
-      'star_buy':'خرید استارز تلگرام','star_self':'برای خودم','star_gift':'برای دیگری','star_submit':'ثبت درخواست استارز','ex_existing':'ولت دارم، ادامه خرید TON','ton_start':'شارژ TON','ton_check':'Payment Check','keeper':'Tonkeeper','topup':'شارژ بانکی',
+      'star_buy':'خرید استارز تلگرام','star_self':'برای خودم','star_confirm':'تأیید و افزودن به سبد','star_submit':'ثبت و پرداخت استارز','ex_existing':'ولت دارم، ادامه خرید TON','ton_start':'شارژ TON','ton_check':'Payment Check','keeper':'Tonkeeper','topup':'شارژ بانکی',
       'manage_cat':'مدیریت دسته‌ها','cases':'پرونده‌ها','admins':'ادمین‌ها','settings':'تنظیمات',
       'setup':'راه‌اندازی','report':'گزارش','channels':'کانال‌ها','broadcast':'پیام همگانی','backup':'بکاپ',
       'phone':'اشتراک تلفن','fixed':'منوی ثابت','join':'عضویت کانال','contact':'چت مشتری'}
@@ -53,7 +53,7 @@ def decorate(btn,config):
         label=label[old.end():].strip() or label
     if item.get('title'):
         title=item['title']
-        if key.split(':')[0] in ('star_view','star_change','star_remove','order','case','deposit','variant','unit','cart_remove','ton_view','deliver','archive','field','lineinfo','assign_set','admin','dep_receipt','orders','cases','manage_cat','manage_product','product','browse','setup','inventory','units','ton_list','receipt_history') and key!='browse:0':
+        if key.split(':')[0] in ('star_submit','star_view','star_change','star_remove','order','case','deposit','variant','unit','cart_remove','ton_view','deliver','archive','field','lineinfo','assign_set','admin','dep_receipt','orders','cases','manage_cat','manage_product','product','browse','setup','inventory','units','ton_list','receipt_history') and key!='browse:0':
             label=title+' · '+label
         else:
             label=title

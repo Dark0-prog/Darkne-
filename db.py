@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS star_requests(
  qty INTEGER NOT NULL CHECK(qty>=50), gift TEXT NOT NULL DEFAULT '',
  status TEXT NOT NULL DEFAULT 'cart' CHECK(status IN ('cart','pending','done','cancelled')),
  submitted INTEGER, closed INTEGER);
+CREATE TABLE IF NOT EXISTS star_charges(
+ rid INTEGER PRIMARY KEY REFERENCES star_requests(id),
+ unit INTEGER NOT NULL CHECK(unit>0), paid INTEGER NOT NULL CHECK(paid>0),
+ refunded INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS star_user ON star_requests(uid,status,id);
 CREATE INDEX IF NOT EXISTS star_status ON star_requests(status,id);
 CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL);
