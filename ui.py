@@ -4,6 +4,7 @@ from __future__ import annotations
 import exchange
 import stars
 import premium
+import richtext
 from ton import amount as ton_amount, NANO
 import html
 import io
@@ -158,7 +159,8 @@ class UI:
             try:
                 await u.callback_query.edit_message_text(text,parse_mode='HTML',reply_markup=markup,disable_web_page_preview=True)
                 return
-            except Exception:
+            except Exception as exc:
+                if "message is not modified" in str(exc).lower(): return
                 pass
         await u.effective_message.reply_text(text,parse_mode='HTML',reply_markup=markup,disable_web_page_preview=True)
 
@@ -171,13 +173,25 @@ class UI:
             await u.effective_message.reply_text('شمارهٔ حساب تلگرام خودتان را با دکمهٔ زیر ارسال کنید.',reply_markup=ReplyKeyboardMarkup(
                 [[KeyboardButton('📱 اشتراک شمارهٔ من',request_contact=True)],[HOME]],resize_keyboard=True))
 
-    async def home(self, u, ctx):
+    async def home(self, u, ctx, page=0):
         uid = u.effective_user.id
         ctx.user_data.pop('flow',None)
         user = self.s.user(uid)
         rows = [[b('🛍 فروشگاه','browse:0'),b('🧺 سبد خرید','cart')],
                 [b('📦 سفارش‌های من','orders:0'),b('👛 کیف پول','wallet')],
                 [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]]
+        if self.d.setting('catalog_home','1')=='1':
+            rows[0]=[b('🧺 سبد خرید','cart')]
+            items=[]
+            for p in self.d.all('SELECT * FROM products WHERE active=1 ORDER BY position,id'):
+                try: self.s.active_product(p['id'])
+                except ShopError: continue
+                items.append(b('🎁 '+p['title'],f'product:{p["id"]}'))
+            rows.extend([[item] for item in items[page*20:(page+1)*20]])
+            nav=[]
+            if page: nav.append(b('قبلی',f'home:{page-1}'))
+            if len(items)>(page+1)*20: nav.append(b('بعدی',f'home:{page+1}'))
+            if nav: rows.append(nav)
         if premium.enabled(self.d):
             rows.append([b('💎 '+premium.title(self.d),'premium_buy','success')])
         if stars.enabled(self.d):
@@ -193,8 +207,8 @@ class UI:
             if self.d.setting('store_open') != '1':
                 rows.insert(0,[b('🛠 راه‌اندازی فروشگاه','setup:0','success')])
         status = STATUS.get(user['status'],user['status'])
-        welcome=self.d.setting('welcome','خوش آمدید {name}').replace('{name}',user['name'])
-        await self.show(u,f'🛍 <b>{esc(self.d.setting("shop_name","فروشگاه"))}</b>\n\n{esc(welcome)}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows)
+        welcome=richtext.render(self.d,'setting:welcome',self.d.setting('welcome','خوش آمدید {name}')).replace('{name}',esc(user['name']))
+        await self.show(u,f'🛍 <b>{richtext.render(self.d,"setting:shop_name",self.d.setting("shop_name","فروشگاه"))}</b>\n\n{welcome}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows)
 
     async def browse(self, u, cid, page=0):
         parent = cid or None
@@ -230,7 +244,7 @@ class UI:
         v=self.d.one('SELECT * FROM variants WHERE id=? AND product_id=? AND active=1',vid,pid) if vid else None
         if vid and not v: raise ShopError('گزینه فعال نیست.')
         price=v['price'] if v else p['price']
-        text=f'🎁 <b>{esc(p["title"])}</b>\n{esc(p["description"])}'
+        text=f'🎁 <b>{richtext.render(self.d,"products:%s:title"%pid,p["title"])}</b>\n{richtext.render(self.d,"products:%s:description"%pid,p["description"])}'
         if v: text+=f'\nگزینه: {esc(v["title"])}'
         if not variants or v:
             text+=f'\n\n💰 مبلغ پرداخت: <b>{money(price)}</b>'
@@ -507,6 +521,7 @@ class UI:
         for key,label in labels.items():
             text+=f'\n{label}: {esc(self.d.setting(key) or "تنظیم نشده")}'
             rows.append([b('✏️ '+label,'setting:'+key)])
+        rows.append([b('نمایش محصولات: '+('منوی اصلی' if self.d.setting('catalog_home','1')=='1' else 'فروشگاه'),'catalog_toggle')])
         rows.append([b('💎 فروش، سود و ارسال TON','ex_panel')])
         rows.append([b('💎 نرخ و فعال‌سازی TON','market_rate')])
         rows += [[b('💳 روش پرداخت پیش‌فرض','default_payment')],[b('🟢 فعال‌سازی فروشگاه' if self.d.setting('store_open')!='1' else '⏸ توقف ثبت سفارش','launch')],
@@ -623,10 +638,10 @@ class UI:
             from urllib.parse import quote
             return await self.show(u,f'👥 دعوت از دوستان\n\n{link}\n\n'+referrals.summary(self.d,uid),
                 [[Button('📨 اشتراک‌گذاری لینک',url='https://t.me/share/url?url='+quote(link,safe=''))]])
-        if action=='home': return await self.home(u,ctx)
+        if action=='home': return await self.home(u,ctx, max(0,int(args[0])) if args and args[0].isdigit() else 0)
         if action=='support':
             return await self.support_prompt(u)
-        if action=='rules': return await self.show(u,'📜 '+esc(self.d.setting('rules','هنوز توضیحی ثبت نشده است.')))
+        if action=='rules': return await self.show(u,'📜 '+richtext.render(self.d,'setting:rules',self.d.setting('rules','هنوز توضیحی ثبت نشده است.')))
         if action=='check_member': return await self.home(u,ctx)
         if action=='browse': return await self.browse(u,integer(),integer(1) if len(args)>1 else 0)
         if action=='product': return await self.product(u,integer(),integer(1) if len(args)>1 else None)
@@ -824,6 +839,9 @@ class UI:
             return await self.settings(u)
         if action=='owner': return await self.owner_menu(u)
         if action=='setup': return await self.setup(u,integer())
+        if action=='catalog_toggle':
+            self.d.set('catalog_home','0' if self.d.setting('catalog_home','1')=='1' else '1')
+            return await self.settings(u)
         if action=='settings': return await self.settings(u)
         if action=='setting':
             key=args[0]
@@ -1212,16 +1230,19 @@ class UI:
                 text=text.translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹','0123456789')).replace(' ','').replace('-','')
                 if not re.fullmatch(r'\d{16}',text): raise ShopError('شماره کارت باید ۱۶ رقم باشد.')
             self.d.set(key,text)
+            if key in ('welcome','rules','shop_name','card_holder'): richtext.save(self.d,'setting:'+key,message,text)
             ctx.user_data.pop('flow',None)
             return await self.settings(u)
         if typ in ('new_category','new_product','new_variant','new_field'):
             if not text or len(text)>80: raise ShopError('عنوان بین ۱ تا ۸۰ نویسه باشد.')
             if typ=='new_category':
                 rid=self.d.run('INSERT INTO categories(parent_id,title) VALUES(?,?)',flow['parent'],text).lastrowid
+                richtext.save(self.d,f'categories:{rid}:title',message,text,f'browse:{rid}')
                 ctx.user_data.pop('flow',None)
                 return await self.manage_cat(u,rid)
             if typ=='new_product':
                 rid=self.d.run('INSERT INTO products(category_id,title) VALUES(?,?)',flow['category'],text).lastrowid
+                richtext.save(self.d,f'products:{rid}:title',message,text,f'product:{rid}')
                 ctx.user_data.pop('flow',None)
                 return await self.manage_product(u,rid)
             if typ=='new_variant':
@@ -1260,6 +1281,9 @@ class UI:
                 maxlen=2000 if key=='description' else 80
                 if len(value)>maxlen or (not value and key in ('title','label')): raise ShopError(f'متن معتبر تا {maxlen} نویسه وارد کنید.')
             self.d.run(f'UPDATE {table} SET {key}=? WHERE id=?',value,rid)
+            if key in ('title','description','label','display_price'):
+                button=({'products':'product','categories':'browse'}.get(table)+':'+str(rid)) if key=='title' and table in ('products','categories') else None
+                richtext.save(self.d,f'{table}:{rid}:{key}',message,value,button)
             self.s.audit(uid,'edit_'+table,rid,key)
             ctx.user_data.pop('flow',None)
             return await self.after_edit(u,table,rid)

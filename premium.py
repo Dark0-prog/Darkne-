@@ -1,3 +1,4 @@
+import richtext
 """Fixed Stars product and per-line recipients."""
 import re
 import secrets
@@ -55,7 +56,7 @@ async def ask_qty(ui,u,ctx):
     eligible(ui,u.effective_user.id)
     from ui import b
     ctx.user_data['flow']={'type':'premium_qty'}
-    await ui.show(u,f'💎 <b>{escape(title(ui.d))}</b>\n{escape(ui.d.setting("premium_description"))}\nمدت اشتراک را انتخاب کنید.',[[b(f'{n} ماهه • {price(ui.d,n):,} تومان',f'premium_plan:{n}')] for n in PLANS if price(ui.d,n)>0]+[[b('بازگشت','browse:0')]])
+    await ui.show(u,f'💎 <b>{richtext.render(ui.d,"setting:premium_title",title(ui.d))}</b>\n{richtext.render(ui.d,"setting:premium_description",ui.d.setting("premium_description"))}\nمدت اشتراک را انتخاب کنید.',[[b(f'{n} ماهه • {price(ui.d,n):,} تومان',f'premium_plan:{n}')] for n in PLANS if price(ui.d,n)>0]+[[b('بازگشت','home' if ui.d.setting('catalog_home','1')=='1' else 'browse:0')]])
 
 async def panel(ui,u):
     from ui import b
@@ -161,6 +162,7 @@ async def receive(ui,u,ctx,f,text):
             text=number(text)
             if not 0<=text<=10**10:raise ShopError('قیمت باید عدد صحیح غیرمنفی تا ۱۰ میلیارد تومان باشد.')
         ui.d.set('premium_'+field+('_'+str(f['plan']) if field=='price' else ''),text)
+        if field in ('title','description'): richtext.save(ui.d,'setting:premium_'+field,u.effective_message,text,'premium_buy' if field=='title' else None)
         ui.s.audit(uid,'premium_'+field)
         ctx.user_data.pop('flow',None)
         return await panel(ui,u)

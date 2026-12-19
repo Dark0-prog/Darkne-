@@ -1,3 +1,4 @@
+import richtext
 """Fixed Stars product and per-line recipients."""
 import re
 import secrets
@@ -55,7 +56,7 @@ async def ask_qty(ui,u,ctx):
     eligible(ui,u.effective_user.id)
     from ui import b
     ctx.user_data['flow']={'type':'star_qty'}
-    text=(f'⭐ <b>{escape(title(ui.d))}</b>\n{escape(ui.d.setting("star_description"))}\n'
+    text=(f'⭐ <b>{richtext.render(ui.d,"setting:star_title",title(ui.d))}</b>\n{richtext.render(ui.d,"setting:star_description",ui.d.setting("star_description"))}\n'
           f'💰 قیمت هر استارز {price(ui.d):,} تومان\n📊 حداقل خرید ۵۰ عدد\n\n👇 تعداد استارز مورد نیاز خود را وارد کنید.')
     await ui.show(u,text,[[b('👛 خرید با کل موجودی','star_max','success')],[b('بازگشت','browse:0','danger')]])
 
@@ -156,6 +157,7 @@ async def receive(ui,u,ctx,f,text):
             text=number(text)
             if not 1<=text<=10**10:raise ShopError('قیمت باید عدد صحیح مثبت تا ۱۰ میلیارد تومان باشد.')
         ui.d.set('star_'+field,text)
+        if field in ('title','description'): richtext.save(ui.d,'setting:star_'+field,u.effective_message,text,'star_buy' if field=='title' else None)
         ui.s.audit(uid,'stars_'+field)
         ctx.user_data.pop('flow',None)
         return await panel(ui,u)

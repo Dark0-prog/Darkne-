@@ -17,7 +17,7 @@ ICONS=sorted(set(x for f in FILES for x in EMO.findall(Path(__file__).with_name(
 MENU={'manage_root':'دسته‌بندی و محصولات','home':'منوی اصلی','wallet':'کیف پول','browse:0':'فروشگاه','cart':'سبد خرید','orders':'سفارش‌ها',
       'register':'ثبت‌نام','rules':'قوانین','work':'میز کار','owner':'پنل مالک','support':'پشتیبانی',
       'ex_buy':'خرید TON از فروشگاه','ex_none':'ممو ندارم','ex_wallet':'تأیید با کیف پول','ex_card':'تأیید با کارت','ex_sent':'ثبت هش انتقال','ex_panel':'فروش و سود TON',
-      'star_buy':'خرید استارز تلگرام','star_self':'برای خودم','star_confirm':'تأیید و افزودن به سبد','star_submit':'ثبت و پرداخت استارز','ex_existing':'ولت دارم، ادامه خرید TON','ton_start':'شارژ TON','ton_check':'Payment Check','keeper':'Tonkeeper','topup':'شارژ بانکی',
+      'premium_buy':'خرید پرمیوم تلگرام','star_buy':'خرید استارز تلگرام','star_self':'برای خودم','star_confirm':'تأیید و افزودن به سبد','star_submit':'ثبت و پرداخت استارز','ex_existing':'ولت دارم، ادامه خرید TON','ton_start':'شارژ TON','ton_check':'Payment Check','keeper':'Tonkeeper','topup':'شارژ بانکی',
       'manage_cat':'مدیریت دسته‌ها','cases':'پرونده‌ها','admins':'ادمین‌ها','settings':'تنظیمات',
       'setup':'راه‌اندازی','report':'گزارش','channels':'کانال‌ها','broadcast':'پیام همگانی','backup':'بکاپ',
       'phone':'اشتراک تلفن','fixed':'منوی ثابت','join':'عضویت کانال','contact':'چت مشتری'}
@@ -51,6 +51,8 @@ def decorate(btn,config):
     label=btn.text.strip()
     if eid and old and (isinstance(btn,InlineKeyboardButton) or key in ('fixed','phone')):
         label=label[old.end():].strip() or label
+    if item.get('source_icon') and eid and key.split(':')[0] in ('browse','product','star_buy','premium_buy'):
+        label=label.replace(item['source_icon'],'',1).strip() or label
     if item.get('title'):
         title=item['title']
         if key.split(':')[0] in ('premium_plan','premium_setplan','premium_price','premium_submit','premium_view','premium_change','premium_remove','star_submit','star_view','star_change','star_remove','order','case','deposit','variant','unit','cart_remove','ton_view','deliver','archive','field','lineinfo','assign_set','admin','dep_receipt','orders','cases','manage_cat','manage_product','product','browse','setup','inventory','units','ton_list','receipt_history') and key!='browse:0':
@@ -69,7 +71,7 @@ def render(text,config):
         eid=config.get('e:'+icon,{}).get('id')
         return f'<tg-emoji emoji-id="{eid}">{icon}</tg-emoji>' if eid else icon
     return ''.join(part if i%2 else EMO.sub(replace,part)
-                   for i,part in enumerate(re.split(r'(<code>.*?</code>|<[^>]+>)',text,flags=re.S)))
+                   for i,part in enumerate(re.split(r'(<code>.*?</code>|<tg-emoji\b[^>]*>.*?</tg-emoji>|<[^>]+>)',text,flags=re.S)))
 
 class StyledBot(ExtBot):
     __slots__=('store',)
@@ -111,9 +113,10 @@ class StyledBot(ExtBot):
                 if data.get(field): styled[field]=render(data[field],cfg)
         try:
             return await super()._do_post(endpoint,styled,**kwargs)
-        except BadRequest:
-            if not cfg or styled==data: raise
-            return await super()._do_post(endpoint,data,**kwargs)
+        except BadRequest as exc:
+            # Never replace the customized keyboard on a harmless repeated edit.
+            if "message is not modified" in str(exc).lower(): raise
+            raise
 
 def options(db,section):
     if section=='icons':return [('e:'+i,i) for i in ICONS]
@@ -197,7 +200,11 @@ async def receive(ui,u,ctx):
     if flow['key'].startswith('c:') or not text or len(entities)>1:
         raise ShopError('یک عنوان یا یک ایموجی پرمیوم بفرستید.')
     if entities:
-        text=text.replace(msg.parse_entity(entities[0]),'',1).strip()
+        from richtext import spans
+        parts=spans(msg,text)
+        if parts:
+            a,z,_=parts[0]
+            text=(text[:a]+text[z:]).strip()
     if text:
         if not flow['key'].startswith('b:'):
             raise ShopError('فقط یک ایموجی پرمیوم بفرستید.')

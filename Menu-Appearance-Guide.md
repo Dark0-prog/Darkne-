@@ -1,0 +1,6 @@
+# Menu and appearance update
+Base: Darkne-Premium-Full.zip. No database schema changes or new environment variables. Back up the live database and confirm the deployed commit before applying.
+- Settings: catalog display toggle; default direct home listing, 20 active products per page, inactive ancestors excluded. Categories remain intact. Special products remain on home.
+- Repeated edit: do not retry an unchanged Telegram message with unstyled data. Other Telegram rejections are no longer silently retried without styling.
+- Appearance editor accepts a custom emoji directly, independently per button. Premium button is explicitly listed. Product/category title editing and Stars/Premium title editing capture an independent icon. Rich text metadata uses existing settings table; welcome, rules, shop name, product detail and special product customer descriptions render scoped entities. Broadcast already preserves entities. Not all editable text fields or every historical/order display render rich entities yet; variant and form titles and setup flows need further work. Telegram eligibility and live rendering unverified.
+- Tests: 44 passed, 7 import errors because python-telegram-bot is unavailable. Syntax checked. Do not treat as production validated. Existing digital payment restrictions remain.
