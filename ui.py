@@ -122,9 +122,9 @@ class UI:
                 text+=' در پنل مالک ← تنظیمات فروشگاه، نام کاربری عمومی پشتیبان را جایگزین شناسهٔ عددی کنید.'
         return await self.show(u,text,support_missing=not name)
 
-    async def show(self, u, text, rows=None, photo=None, support_missing=False):
+    async def show(self, u, text, rows=None, photo=None, support_missing=False, compact=False):
         rows = list(rows or [])
-        rows = [part for row in rows for part in ([[button] for button in row] if len(row)>1 and sum(len(button.text) for button in row)>36 else [row])]
+        if not compact: rows = [part for row in rows for part in ([[button] for button in row] if len(row)>1 and sum(len(button.text) for button in row)>36 else [row])]
         uid = u.effective_user.id
         support = self.support_name(uid)
         foot = [b(HOME,'home')]
@@ -177,29 +177,30 @@ class UI:
         uid = u.effective_user.id
         ctx.user_data.pop('flow',None)
         user = self.s.user(uid)
-        rows = [[b('🛍 فروشگاه','browse:0'),b('🧺 سبد خرید','cart')],
-                [b('📦 سفارش‌های من','orders:0'),b('👛 کیف پول','wallet')],
-                [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]]
-        if self.d.setting('catalog_home','1')=='1':
-            rows[0]=[b('🧺 سبد خرید','cart')]
-            items=[]
+        direct = self.d.setting('catalog_home','1')=='1'
+        items=[]
+        if premium.enabled(self.d):
+            items.append(b('💎 '+premium.title(self.d),'premium_buy','success'))
+        if stars.enabled(self.d):
+            items.append(b('⭐ '+stars.title(self.d),'star_buy','success'))
+        if self.d.setting('sell_enabled')=='1':
+            items.append(b('💎 خرید TON از فروشگاه','ex_buy','success'))
+        if direct:
             for p in self.d.all('SELECT * FROM products WHERE active=1 ORDER BY position,id'):
                 try: self.s.active_product(p['id'])
                 except ShopError: continue
                 items.append(b('🎁 '+p['title'],f'product:{p["id"]}'))
-            rows.extend([[item] for item in items[page*20:(page+1)*20]])
+            page=min(page,max(0,(len(items)-1)//20))
+            rows=chunks(items[page*20:(page+1)*20])
             nav=[]
             if page: nav.append(b('قبلی',f'home:{page-1}'))
             if len(items)>(page+1)*20: nav.append(b('بعدی',f'home:{page+1}'))
             if nav: rows.append(nav)
-        if premium.enabled(self.d):
-            rows.append([b('💎 '+premium.title(self.d),'premium_buy','success')])
-        if stars.enabled(self.d):
-            rows.append([b('⭐ '+stars.title(self.d),'star_buy','success')])
-        if self.d.setting('ref_on')=='1':
-            rows.append([b('👥 دعوت از دوستان','invite')])
-        if self.d.setting('sell_enabled')=='1':
-            rows.append([b('💎 خرید TON از فروشگاه','ex_buy','success')])
+        else:
+            rows=[[b('🛍 فروشگاه','browse:0')]]+chunks(items)
+        rows.extend([[b('🧺 سبد خرید','cart'),b('👛 کیف پول','wallet')],
+                     [b('📦 سفارش‌های من','orders:0')]+([b('👥 دعوت از دوستان','invite')] if self.d.setting('ref_on')=='1' else []),
+                     [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]])
         if self.s.staff(uid):
             rows.append([b('🧑‍💼 میز کار ادمین','work','success')])
         if uid == self.s.owner:
@@ -208,7 +209,7 @@ class UI:
                 rows.insert(0,[b('🛠 راه‌اندازی فروشگاه','setup:0','success')])
         status = STATUS.get(user['status'],user['status'])
         welcome=richtext.render(self.d,'setting:welcome',self.d.setting('welcome','خوش آمدید {name}')).replace('{name}',esc(user['name']))
-        await self.show(u,f'🛍 <b>{richtext.render(self.d,"setting:shop_name",self.d.setting("shop_name","فروشگاه"))}</b>\n\n{welcome}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows)
+        await self.show(u,f'🛍 <b>{richtext.render(self.d,"setting:shop_name",self.d.setting("shop_name","فروشگاه"))}</b>\n\n{welcome}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows,compact=True)
 
     async def browse(self, u, cid, page=0):
         parent = cid or None
