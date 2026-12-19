@@ -96,9 +96,12 @@ class Runtime:
             if re.fullmatch(r'/start(?:@\w+)?\s+\S+',text) or text in ('/start','/menu','/cancel') or re.fullmatch(r'/(start|menu|cancel)@\w+',text):
                 await u.effective_message.reply_text('از منو استفاده کنید. در تمام مراحل می‌توانید به پشتیبانی مراجعه کنید.',reply_markup=ReplyKeyboardMarkup([[HOME]],resize_keyboard=True,is_persistent=True))
                 return await self.ui.home(u,ctx)
-            deep=re.fullmatch(r'/(case|order|deposit|stars)_(\d+)(?:@\w+)?',text)
+            deep=re.fullmatch(r'/(case|order|deposit|stars|premium)_(\d+)(?:@\w+)?',text)
             if deep:
                 kind,rid=deep[1],int(deep[2])
+                if kind=='premium':
+                    import premium
+                    return await premium.view(self.ui,u,rid)
                 if kind=='stars':
                     import stars
                     return await stars.view(self.ui,u,rid)

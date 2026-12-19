@@ -53,7 +53,7 @@ def decorate(btn,config):
         label=label[old.end():].strip() or label
     if item.get('title'):
         title=item['title']
-        if key.split(':')[0] in ('star_submit','star_view','star_change','star_remove','order','case','deposit','variant','unit','cart_remove','ton_view','deliver','archive','field','lineinfo','assign_set','admin','dep_receipt','orders','cases','manage_cat','manage_product','product','browse','setup','inventory','units','ton_list','receipt_history') and key!='browse:0':
+        if key.split(':')[0] in ('premium_plan','premium_setplan','premium_price','premium_submit','premium_view','premium_change','premium_remove','star_submit','star_view','star_change','star_remove','order','case','deposit','variant','unit','cart_remove','ton_view','deliver','archive','field','lineinfo','assign_set','admin','dep_receipt','orders','cases','manage_cat','manage_product','product','browse','setup','inventory','units','ton_list','receipt_history') and key!='browse:0':
             label=title+' · '+label
         else:
             label=title

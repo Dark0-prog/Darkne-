@@ -226,7 +226,7 @@ class Shop:
         return stock
 
     def cart_size(self,uid):
-        return self.db.one("SELECT (SELECT count(*) FROM cart WHERE user_id=?) + (SELECT count(*) FROM star_requests WHERE uid=? AND status='cart')",uid,uid)[0]
+        return self.db.one("SELECT (SELECT count(*) FROM cart WHERE user_id=?) + (SELECT count(*) FROM star_requests WHERE uid=? AND status='cart') + (SELECT count(*) FROM premium_requests WHERE uid=? AND status='cart')",uid,uid,uid)[0]
 
     def add_cart(self, uid, pid, vid, qty, method, answers):
         if self.cart_size(uid) >= 12:

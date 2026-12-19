@@ -27,6 +27,17 @@ CREATE TABLE IF NOT EXISTS star_charges(
  refunded INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS star_user ON star_requests(uid,status,id);
 CREATE INDEX IF NOT EXISTS star_status ON star_requests(status,id);
+CREATE TABLE IF NOT EXISTS premium_requests(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL REFERENCES users(id),
+ qty INTEGER NOT NULL CHECK(qty IN (1,3,6,12)), gift TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'cart' CHECK(status IN ('cart','pending','done','cancelled')),
+ submitted INTEGER, closed INTEGER);
+CREATE TABLE IF NOT EXISTS premium_charges(
+ rid INTEGER PRIMARY KEY REFERENCES premium_requests(id),
+ unit INTEGER NOT NULL CHECK(unit>0), paid INTEGER NOT NULL CHECK(paid>0),
+ refunded INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS premium_user ON premium_requests(uid,status,id);
+CREATE INDEX IF NOT EXISTS premium_status ON premium_requests(status,id);
 CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS categories(
  id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES categories(id), title TEXT NOT NULL,
