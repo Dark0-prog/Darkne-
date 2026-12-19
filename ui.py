@@ -177,30 +177,17 @@ class UI:
         uid = u.effective_user.id
         ctx.user_data.pop('flow',None)
         user = self.s.user(uid)
-        direct = self.d.setting('catalog_home','1')=='1'
-        items=[]
+        rows = [[b('🛍 فروشگاه','browse:0'),b('🧺 سبد خرید','cart')],
+                [b('📦 سفارش‌های من','orders:0'),b('👛 کیف پول','wallet')],
+                [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]]
         if premium.enabled(self.d):
-            items.append(b('💎 '+premium.title(self.d),'premium_buy','success'))
+            rows.append([b('💎 '+premium.title(self.d),'premium_buy','success')])
         if stars.enabled(self.d):
-            items.append(b('⭐ '+stars.title(self.d),'star_buy','success'))
+            rows.append([b('⭐ '+stars.title(self.d),'star_buy','success')])
+        if self.d.setting('ref_on')=='1':
+            rows.append([b('👥 دعوت از دوستان','invite')])
         if self.d.setting('sell_enabled')=='1':
-            items.append(b('💎 خرید TON از فروشگاه','ex_buy','success'))
-        if direct:
-            for p in self.d.all('SELECT * FROM products WHERE active=1 ORDER BY position,id'):
-                try: self.s.active_product(p['id'])
-                except ShopError: continue
-                items.append(b('🎁 '+p['title'],f'product:{p["id"]}'))
-            page=min(page,max(0,(len(items)-1)//20))
-            rows=chunks(items[page*20:(page+1)*20])
-            nav=[]
-            if page: nav.append(b('قبلی',f'home:{page-1}'))
-            if len(items)>(page+1)*20: nav.append(b('بعدی',f'home:{page+1}'))
-            if nav: rows.append(nav)
-        else:
-            rows=[[b('🛍 فروشگاه','browse:0')]]+chunks(items)
-        rows.extend([[b('🧺 سبد خرید','cart'),b('👛 کیف پول','wallet')],
-                     [b('📦 سفارش‌های من','orders:0')]+([b('👥 دعوت از دوستان','invite')] if self.d.setting('ref_on')=='1' else []),
-                     [b('🪪 ثبت‌نام و احراز هویت','register'),b('📜 قوانین فروشگاه','rules')]])
+            rows.append([b('💎 خرید TON از فروشگاه','ex_buy','success')])
         if self.s.staff(uid):
             rows.append([b('🧑‍💼 میز کار ادمین','work','success')])
         if uid == self.s.owner:
@@ -209,7 +196,7 @@ class UI:
                 rows.insert(0,[b('🛠 راه‌اندازی فروشگاه','setup:0','success')])
         status = STATUS.get(user['status'],user['status'])
         welcome=richtext.render(self.d,'setting:welcome',self.d.setting('welcome','خوش آمدید {name}')).replace('{name}',esc(user['name']))
-        await self.show(u,f'🛍 <b>{richtext.render(self.d,"setting:shop_name",self.d.setting("shop_name","فروشگاه"))}</b>\n\n{welcome}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows,compact=True)
+        await self.show(u,f'🛍 <b>{richtext.render(self.d,"setting:shop_name",self.d.setting("shop_name","فروشگاه"))}</b>\n\n{welcome}\nوضعیت ثبت‌نام: {status}\nموجودی: {money(user["balance"])}',rows)
 
     async def browse(self, u, cid, page=0):
         parent = cid or None
@@ -522,7 +509,6 @@ class UI:
         for key,label in labels.items():
             text+=f'\n{label}: {esc(self.d.setting(key) or "تنظیم نشده")}'
             rows.append([b('✏️ '+label,'setting:'+key)])
-        rows.append([b('نمایش محصولات: '+('منوی اصلی' if self.d.setting('catalog_home','1')=='1' else 'فروشگاه'),'catalog_toggle')])
         rows.append([b('💎 فروش، سود و ارسال TON','ex_panel')])
         rows.append([b('💎 نرخ و فعال‌سازی TON','market_rate')])
         rows += [[b('💳 روش پرداخت پیش‌فرض','default_payment')],[b('🟢 فعال‌سازی فروشگاه' if self.d.setting('store_open')!='1' else '⏸ توقف ثبت سفارش','launch')],
@@ -841,7 +827,7 @@ class UI:
         if action=='owner': return await self.owner_menu(u)
         if action=='setup': return await self.setup(u,integer())
         if action=='catalog_toggle':
-            self.d.set('catalog_home','0' if self.d.setting('catalog_home','1')=='1' else '1')
+            self.s.owner_only(u.effective_user.id)
             return await self.settings(u)
         if action=='settings': return await self.settings(u)
         if action=='setting':

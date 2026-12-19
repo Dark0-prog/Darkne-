@@ -97,12 +97,9 @@ class StyledBot(ExtBot):
             if len(registry)!=initial:self.store.set('button_registry',dumps(registry))
             if cfg:
                 rows=[]
-                # Home keyboard contains these three stable navigation callbacks.
-                callbacks={b.callback_data for row in markup.inline_keyboard for b in row}
-                compact={'cart','wallet','register','rules'}.issubset(callbacks)
                 for row in markup.inline_keyboard:
                     final=[decorate(b,cfg) for b in row]
-                    if not compact and len(final)>1 and any(len(btn.text)>18 for btn in final):
+                    if len(final)>1 and any(len(btn.text)>18 for btn in final):
                         rows.extend([[btn] for btn in final])
                     else:
                         rows.append(final)

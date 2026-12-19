@@ -1,0 +1,4 @@
+Rollback menu layout only. Base: Darkne-Menu-Layout-Update applied to Darkne-Menu-Appearance-Full.
+Replace ui.py and appearance.py. Back up the live database first. Deploy latest commit and send /start.
+Normal products remain in their original categories; Stars, Premium and TON retain their existing visibility conditions. The direct-catalog setting is no longer used; existing stored settings are not deleted.
+No database migration or Railway variable changes. 44 tests passed; 7 import errors because python-telegram-bot is unavailable. Live Telegram rendering not tested.
