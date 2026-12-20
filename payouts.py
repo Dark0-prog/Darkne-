@@ -52,6 +52,8 @@ def finish(shop,oid,txid,actor=None):
         if db.one('SELECT 1 FROM ton_sales WHERE txid=?',txid):raise ShopError('شناسهٔ تراکنش تکراری است.')
         db.run("UPDATE ton_sales SET state='sent',txid=? WHERE oid=?",txid,oid)
         db.run("UPDATE orders SET status='completed' WHERE id=?",oid)
+        import reports
+        reports.enqueue(db,'order',oid)
         shop.audit(actor or 0,'ton_sent',oid,txid)
         shop.notify(row['user_id'],f'✅ ارسال {amount(row["nano"])} TON برای سفارش #{oid} ثبت شد.\n{txid}',f'ton-sent:{oid}')
 

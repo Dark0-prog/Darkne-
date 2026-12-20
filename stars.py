@@ -126,6 +126,9 @@ async def callback(ui,u,ctx,action,args):
             if not row:raise ShopError('این درخواست قبلاً تعیین تکلیف شده است.')
             d.run('UPDATE star_requests SET status=?,closed=? WHERE id=?',state,now(),rid)
             refund=''
+            if state=='done':
+                import reports
+                reports.enqueue(d,'star',rid)
             if state=='cancelled':
                 charge=d.one('SELECT paid FROM star_charges WHERE rid=? AND refunded=0',rid)
                 if charge:

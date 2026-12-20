@@ -9,7 +9,7 @@ import re
 
 from dotenv import load_dotenv
 from telegram import BotCommand, ReplyKeyboardMarkup, Update
-from telegram.error import BadRequest, Conflict, Forbidden, RetryAfter
+from telegram.error import BadRequest, Conflict, Forbidden, RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from db import DB, now
@@ -37,6 +37,7 @@ class Runtime:
         self.ui=UI(shop)
         self.task=None
         self.payout_task=None
+        self.report_task=None
 
     async def gate(self,u,ctx):
         if not u.effective_chat or u.effective_chat.type!='private' or not u.effective_user:
@@ -45,16 +46,23 @@ class Runtime:
         start = re.fullmatch(r'/start(?:@\w+)?\s+ref_([0-9]{1,18})', u.message.text or '') if u.message else None
         self.s.touch(person.id,person.full_name,person.username,int(start[1]) if start else None)
         self.s.expire()
-        if u.callback_query:
-            try: await u.callback_query.answer()
+        query = u.callback_query
+        checking = query and query.data == 'check_member'
+        if query and not checking:
+            try: await query.answer()
             except BadRequest: pass
         is_support=(u.callback_query and u.callback_query.data=='support') or (u.message and u.message.text==SUPPORT)
         if is_support: return True
         user=self.s.user(person.id)
         if user['blocked'] and person.id!=self.s.owner:
+            if checking:
+                await self.membership_feedback(query, '⛔ دسترسی شما مسدود شده است.')
             await self.ui.show(u,'⛔ دسترسی شما مسدود شده است. برای پیگیری با پشتیبانی تماس بگیرید.')
             return False
-        if self.s.staff(person.id): return True
+        if self.s.staff(person.id):
+            if checking:
+                await self.membership_feedback(query, 'خوش آمدید 👋', alert=False)
+            return True
         missing=[]
         channels=self.d.all('SELECT * FROM channels')
         stamp=tuple(c['id'] for c in channels)
@@ -68,6 +76,8 @@ class Runtime:
                 if member.status not in ('member','administrator','creator') and not (member.status=='restricted' and getattr(member,'is_member',False)):
                     missing.append(channel)
             except Exception:
+                if checking:
+                    await self.membership_feedback(query, '⚠️ بررسی عضویت فعلاً ممکن نیست. لطفاً دوباره تلاش کنید.')
                 log.warning('membership check unavailable channel=%s',channel['id'])
                 await self.ui.show(u,'⚠️ بررسی عضویت فعلاً ممکن نیست؛ با پشتیبانی تماس بگیرید یا دوباره امتحان کنید.',[[b('🔄 تلاش دوباره','check_member')]])
                 return False
@@ -75,10 +85,27 @@ class Runtime:
             from telegram import InlineKeyboardButton
             rows=[[InlineKeyboardButton('📢 '+c['title'],url=c['url'],style='success')] for c in missing]
             rows.append([b('✅ عضو شدم؛ بررسی کن','check_member')])
-            await self.ui.show(u,'📢 برای استفاده از فروشگاه، ابتدا عضو کانال‌های زیر شوید.',rows)
+            prompt = '📢 برای استفاده از فروشگاه، ابتدا عضو کانال‌های زیر شوید.'
+            if checking:
+                count = str(len(missing)).translate(str.maketrans('0123456789', '۰۱۲۳۴۵۶۷۸۹'))
+                prompt = f'⚠️ هنوز عضو {count} کانال نیستید. لطفاً در کانال‌های زیر عضو شوید و دوباره «عضو شدم» را بزنید.'
+                await self.membership_feedback(query, prompt)
+            await self.ui.show(u,prompt,rows)
             return False
+        if checking:
+            welcome = '✅ عضویت شما تأیید شد. به فروشگاه خوش آمدید! 🌷' if channels else 'به فروشگاه خوش آمدید! 🌷'
+            await self.membership_feedback(query, welcome, alert=False)
         ctx.user_data.update(joined=stamp,joined_at=now())
         return True
+
+    @staticmethod
+    async def membership_feedback(query, text, alert=True):
+        try:
+            await query.answer(text=text, show_alert=alert)
+        except TelegramError:
+            # Slow channel checks can outlive Telegram's callback window.
+            with contextlib.suppress(TelegramError):
+                await query.message.reply_text(text)
 
     def fixed_title(self):
         from appearance import theme
@@ -124,6 +151,9 @@ class Runtime:
                     await self.ui.show(u,'⚠️ انجام عملیات با مشکل مواجه شد. وضعیت سفارش را بررسی کنید و با پشتیبانی تماس بگیرید.')
 
     async def startup(self,app):
+        import reports
+        for row in self.d.all("SELECT seq FROM sales_reports WHERE state='sending'"):
+            reports.uncertain(self.s,row['seq'])
         # A crash while sending cannot prove whether Telegram delivered the message.
         with self.d.tx():
             self.d.run("UPDATE deliveries SET status='uncertain' WHERE status='sending'")
@@ -132,11 +162,15 @@ class Runtime:
             for row in self.d.all("SELECT id FROM deliveries WHERE status='uncertain'"):
                 self.s.notify(self.s.owner,f'⚠️ وضعیت ارسال #{row["id"]} نامشخص است؛ از گزارش مالک، سفارش مربوطه را بررسی کنید.',f'uncertain-start:{row["id"]}')
         await app.bot.set_my_commands([BotCommand('start','منوی اصلی'),BotCommand('menu','نمایش منو'),BotCommand('cancel','خروج از مرحلهٔ جاری')])
+        self.report_task=asyncio.create_task(reports.worker(self.s,app.bot),name="sales-reports")
         import payouts
         self.payout_task=asyncio.create_task(payouts.worker(self.s),name='ton-payouts')
         self.task=asyncio.create_task(self.worker(app.bot),name='shop-worker')
 
     async def stop(self,app):
+        if self.report_task:
+            self.report_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError): await self.report_task
         if self.payout_task:
             self.payout_task.cancel()
             with contextlib.suppress(asyncio.CancelledError): await self.payout_task
@@ -149,9 +183,14 @@ class Runtime:
 
     async def worker(self,bot):
         import json
+        next_review_check = 0
         while True:
             try:
                 self.s.expire()
+                current = now()
+                if current >= next_review_check:
+                    next_review_check = current + 60
+                    self.s.remind_reviews(current)
                 delivery=self.d.one("SELECT d.*,l.order_id,o.user_id,l.title FROM deliveries d JOIN order_lines l ON l.id=d.line_id JOIN orders o ON o.id=l.order_id WHERE d.status='pending' AND o.status='paid' ORDER BY d.id LIMIT 1")
                 if delivery:
                     did=delivery['id']
@@ -229,7 +268,7 @@ def main():
     with single_poller(path):
         db=DB(path)
         shop=Shop(db,owner,ids(os.getenv('ADMIN_IDS','')))
-        shop.touch(owner,'مالک')
+        shop.ensure_owner()
         build_app(token,shop).run_polling(allowed_updates=['message','callback_query'],drop_pending_updates=False)
 
 

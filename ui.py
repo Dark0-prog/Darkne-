@@ -17,7 +17,7 @@ import sqlite3
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
 from db import dumps, now
-from shop import ShopError, number
+from shop import ShopError, number, receipt_deadline
 
 log = logging.getLogger(__name__)
 HOME = '🏠 منوی اصلی'
@@ -369,7 +369,7 @@ class UI:
                 if order['status']=='paid' and line['delivery']=='manual' and not line['fulfilled']:
                     rows.append([b('📤 تحویل '+line['title'],f'deliver:{line["id"]}','success')])
         if order['status']=='awaiting_receipt' and order['card_amount'] and not (part and part['bank_ok']):
-            text+=f'\n\n⏱ فرصت ارسال رسید: {max(0,order["expires_at"]-now())//60} دقیقه\nشماره کارت: <code>{esc(self.d.setting("card_number"))}</code>\nبه نام: {esc(self.d.setting("card_holder"))}\nمبلغ دقیق واریز: {money(order["card_amount"])}'
+            text+=f'\n\n⏱ مهلت ارسال رسید: {receipt_deadline(order["expires_at"])}\nشماره کارت: <code>{esc(self.d.setting("card_number"))}</code>\nبه نام: {esc(self.d.setting("card_holder"))}\nمبلغ دقیق واریز: {money(order["card_amount"])}'
             if actor==order['user_id']: rows.append([b('🧾 ارسال رسید پرداخت',f'receipt:{oid}','success')])
         if order['status']=='expired' and order['card_amount'] and not order['receipt'] and actor==order['user_id']:
             rows.append([b('⚠️ واریز کرده‌ام؛ ارسال رسید دیرهنگام',f'receipt:{oid}')])
@@ -486,6 +486,7 @@ class UI:
             [b('🛠 راه‌اندازی / مرور تنظیمات','setup:0'),b('⚙️ تنظیمات فروشگاه','settings')],
             [b('🗂 دسته‌بندی و محصولات','manage_cat:0')],[b('🪪 فرم ثبت‌نام','fields:0')],
             [b('👥 مشتریان','cases:0'),b('🧑‍💼 ادمین‌ها','admins')],
+            [b('📊 کانال گزارش فروش','sales')],
             [b('📢 کانال‌های اجباری','channels'),b('📣 پیام همگانی','broadcast')],
             [b('📊 گزارش و بایگانی','report'),b('💾 دریافت بکاپ','backup')]])
 
@@ -824,6 +825,9 @@ class UI:
             self.d.set('ton_rate',flow['rate'])
             ctx.user_data.pop('flow',None)
             return await self.settings(u)
+        if action=='sales' or action.startswith('sales_'):
+            import reports
+            return await reports.panel(self,u,ctx,action,args)
         if action=='owner': return await self.owner_menu(u)
         if action=='setup': return await self.setup(u,integer())
         if action=='catalog_toggle':
@@ -973,7 +977,7 @@ class UI:
         if action=='assign':
             target=integer()
             rows=[[b('👑 خود مالک',f'assign_set:{target}:{self.s.owner}')]]
-            rows += [[b(f'{a["id"]} @{a["username"]}',f'assign_set:{target}:{a["id"]}')] for a in self.d.all('SELECT * FROM admins WHERE active=1')]
+            rows += [[b(f'{a["id"]} @{a["username"]}',f'assign_set:{target}:{a["id"]}')] for a in self.d.all('SELECT * FROM admins WHERE active=1 AND id<>?',target)]
             return await self.show(u,'مسئول ثبت‌نام و سفارش‌های این مشتری را انتخاب کنید.',rows)
         if action=='assign_set':
             self.s.assign(uid,integer(),integer(1))
@@ -1298,6 +1302,9 @@ class UI:
             self.d.run('UPDATE admins SET username=? WHERE id=?',text,flow['id'])
             ctx.user_data.pop('flow',None)
             return await self.admins(u)
+        if typ=='sales_input':
+            import reports
+            return await reports.configure(self,u,ctx,text)
         if typ=='channel_id':
             cid=number(text)
             chat=await ctx.bot.get_chat(cid)

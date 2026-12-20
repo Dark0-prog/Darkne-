@@ -73,9 +73,12 @@ class Options(unittest.IsolatedAsyncioTestCase):
             api.assert_not_called()
         self.s.assign(1,10,2)
         with self.assertRaises(ShopError):payouts.finish(self.s,1,'a'*64,2)
+        self.d.set('sales_channel',-100123)
+        self.d.set('sales_enabled',1)
         await self.update(1,callback='ex_sent:1')
         await self.update(1,text='a'*64)
         self.assertEqual(self.d.one('SELECT status FROM orders')[0],'completed')
+        self.assertIn('فعال‌سازی ولت', self.d.one('SELECT body FROM sales_reports')[0])
 
     async def test_card(self):
         await self.update(1,callback='wa_toman')

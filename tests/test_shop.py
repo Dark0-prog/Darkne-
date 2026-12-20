@@ -13,6 +13,60 @@ from shop import Shop, ShopError, national_valid, number
 
 
 class ShopTests(unittest.TestCase):
+    def test_self_review_legacy_assignment(self):
+        with self.assertRaises(ShopError):
+            self.s.assign(1,2,2)
+        self.d.run("UPDATE users SET admin_id=2,status='pending' WHERE id=2")
+        with self.assertRaises(ShopError):
+            self.s.review_profile(2,2,True)
+        self.s.review_profile(1,2,True)
+
+    def test_owner_restart(self):
+        shop=Shop(self.d,99)
+        shop.ensure_owner()
+        shop.touch(99,'Example','example')
+        shop.ensure_owner()
+        self.assertEqual(shop.user(99)['username'],'example')
+        self.assertEqual(shop.user(99)['name'],'Example')
+
+    def test_resubmit_alert(self):
+        self.s.assign(1,10,2)
+        oid=self.make_card()
+        self.s.submit_order_receipt(10,oid,self.receipt())
+        self.d.run("UPDATE notifications SET status='sent'")
+        self.s.reject_order(1,oid,'x')
+        self.s.submit_order_receipt(10,oid,self.receipt('new'))
+        rows=self.d.all("SELECT recipient FROM notifications WHERE event_key LIKE 'receipt:%' AND status='pending'")
+        self.assertCountEqual([r[0] for r in rows],[1,2])
+
+    def test_review_reminder(self):
+        oid=self.make_card()
+        self.s.submit_order_receipt(10,oid,self.receipt())
+        start=self.d.one('SELECT created_at FROM receipt_history')[0]
+        def count():
+            return self.d.one("SELECT count(*) FROM notifications WHERE event_key LIKE 'review-reminder:%'")[0]
+        self.s.remind_reviews(start+3599)
+        self.assertEqual(count(),0)
+        self.s.remind_reviews(start+3600)
+        self.s.remind_reviews(start+7200)
+        self.assertEqual(count(),1)
+        self.s.reject_order(1,oid,'x')
+        self.s.submit_order_receipt(10,oid,self.receipt('new'))
+        self.s.approve_order(1,oid)
+        self.s.remind_reviews(start+10800)
+        self.assertEqual(count(),1)
+
+    def test_mixed_deadline_notice(self):
+        from shop import receipt_deadline
+        oid=self.make_card()
+        end=now()+1600
+        self.d.run('INSERT INTO ton_parts(oid,code,total) VALUES(?,123,100)',oid)
+        self.d.run('UPDATE orders SET expires_at=? WHERE id=?',end,oid)
+        self.s.submit_order_receipt(10,oid,self.receipt())
+        self.s.reject_order(1,oid,'x')
+        self.assertEqual(self.d.one('SELECT expires_at FROM orders')[0],end)
+        self.assertIn(receipt_deadline(end),self.d.one("SELECT text FROM notifications WHERE event_key LIKE 'reject-order:%'")[0])
+
     def setUp(self):
         self.d=DB(':memory:')
         self.s=Shop(self.d,1,[2,3])

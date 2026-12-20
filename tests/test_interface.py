@@ -29,7 +29,9 @@ class TelegramAPI(BaseRequest):
         params=request_data.parameters if request_data else {}
         self.calls.append((endpoint,params))
         if endpoint=='getMe': result={'id':999,'is_bot':True,'first_name':'Shop','username':'test_shop_bot'}
-        elif endpoint=='getChatMember': result={'status':'administrator' if int(params['user_id'])==999 else self.member,'user':{'id':int(params['user_id']),'is_bot':False,'first_name':'Member'}}
+        elif endpoint=='getChatMember' and self.member is None:
+            return 400,json.dumps({'ok':False,'error_code':400,'description':'Bad Request: unavailable'}).encode()
+        elif endpoint=='getChatMember': result={'status':'administrator' if int(params['user_id'])==999 else (self.member[int(params['chat_id'])] if isinstance(self.member,dict) else self.member),'user':{'id':int(params['user_id']),'is_bot':False,'first_name':'Member'}}
         elif endpoint=='getChat': result={'id':int(params['chat_id']),'type':'channel','title':'کانال تست','accent_color_id':1,'max_reaction_count':3}
         elif endpoint in ('answerCallbackQuery','setMyCommands'): result=True
         else:
@@ -108,6 +110,27 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('آمادهٔ تحویل',self.texts())
         markups=[params['reply_markup'] for _,params in self.api.calls if 'reply_markup' in params]
         self.assertTrue(any('success' in str(m) for m in markups))
+
+    async def test_membership_feedback(self):
+        self.d.run("INSERT INTO channels VALUES(-101,'اول','https://t.me/first'),(-102,'دوم','https://t.me/second')")
+        for status, expected, alert in [
+            ('left','۲ کانال',True),
+            ({-101:'member',-102:'left'},'۱ کانال',True),
+            (None,'فعلاً ممکن نیست',True),
+            ('member','خوش آمدید',False),
+            ('left','۲ کانال',True),
+        ]:
+            with self.subTest(status=status):
+                self.api.member=status
+                self.api.calls.clear()
+                await self.update(uid=55,callback='check_member')
+                answers=[p for e,p in self.api.calls if e=='answerCallbackQuery']
+                self.assertEqual(len(answers),1)
+                self.assertIn(expected,answers[0]['text'])
+                self.assertEqual(bool(answers[0].get('show_alert')),alert)
+                if isinstance(status,dict):
+                    self.assertIn('https://t.me/second',str(self.api.calls))
+                    self.assertNotIn('https://t.me/first',str(self.api.calls))
 
     async def test_unjoined_customer_blocked_but_support_available(self):
         self.d.run("INSERT INTO channels VALUES(-100123,'کانال','https://t.me/test')")

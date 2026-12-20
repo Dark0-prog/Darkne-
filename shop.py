@@ -1,6 +1,7 @@
 """Business rules shared by customer, owner and staff interfaces. No external shop API."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -11,6 +12,11 @@ from db import DB, dumps, now
 
 class ShopError(Exception):
     """A safe, customer-facing Persian error."""
+
+
+def receipt_deadline(timestamp):
+    local = datetime.fromtimestamp(timestamp, timezone(timedelta(hours=3, minutes=30)))
+    return local.strftime('%Y-%m-%d %H:%M:%S') + ' به وقت تهران'
 
 
 def number(text):
@@ -38,6 +44,10 @@ class Shop:
         for aid in admins:
             if aid != owner_id:
                 db.run('INSERT OR IGNORE INTO admins(id) VALUES(?)', aid)
+
+    def ensure_owner(self):
+        self.db.run('INSERT INTO users(id,name,created_at) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING',
+                    self.owner, 'مالک', now())
 
     def user(self, uid):
         return self.db.one('SELECT * FROM users WHERE id=?', uid)
@@ -94,6 +104,8 @@ class Shop:
         self.owner_only(actor)
         if aid is not None and aid != self.owner and not self.staff(aid):
             raise ShopError('ادمین فعال نیست.')
+        if aid == uid and uid != self.owner:
+            raise ShopError('ادمین نمی‌تواند مسئول پروندهٔ خودش باشد.')
         # NULL means the owner personally handles the case.
         aid = None if aid == self.owner else aid
         with self.db.tx():
@@ -157,6 +169,8 @@ class Shop:
 
     def review_profile(self, actor, uid, approve, reason=''):
         self.access(actor, uid)
+        if actor == uid and actor != self.owner:
+            raise ShopError('بررسی احراز هویت خودتان مجاز نیست.')
         with self.db.tx():
             row = self.db.run("UPDATE users SET status=?,reason=? WHERE id=? AND status='pending'",
                               'approved' if approve else 'rejected', reason, uid)
@@ -358,6 +372,20 @@ class Shop:
                 if order['card_amount']:message+=' برای واریز بانکی دیرهنگام، رسید را از صفحه سفارش ارسال کنید.'
                 self.notify(uid,message,f'expired:{oid}')
 
+    def remind_reviews(self, timestamp):
+        # One reminder per receipt, including older receipts after a restart.
+        with self.db.tx():
+            rows = self.db.all("""
+                SELECT o.id, o.user_id, h.id AS receipt_id
+                FROM orders o JOIN receipt_history h ON h.unique_id=o.receipt_unique
+                WHERE o.status='review' AND h.created_at<=?
+                  AND NOT EXISTS (SELECT 1 FROM notifications
+                                  WHERE event_key='review-reminder:' || h.id || ':' || ?)
+            """, timestamp - 3600, self.owner)
+            for row in rows:
+                self.alert(row['user_id'], f"⏰ سفارش /order_{row['id']} هنوز نیاز به بررسی دارد.",
+                           f"review-reminder:{row['receipt_id']}")
+
     def submit_order_receipt(self, uid, oid, payload):
         with self.db.tx():
             order = self.db.one('SELECT * FROM orders WHERE id=? AND user_id=?', oid, uid)
@@ -377,7 +405,7 @@ class Shop:
                 self.notify(self.owner, f'⚠️ رسید دیرهنگام سفارش منقضی #{oid}. موجودی آزاد و کیف پول برگردانده شده است. /order_{oid}', f'late:{oid}')
             else:
                 self.db.run("UPDATE orders SET status='review',receipt=?,receipt_unique=? WHERE id=?", dumps(payload), unique, oid)
-                self.alert(uid, f'🧾 رسید سفارش #{oid} آمادهٔ بررسی است. /order_{oid}', f'receipt:{oid}')
+                self.alert(uid, f'🧾 رسید سفارش #{oid} آمادهٔ بررسی است. /order_{oid}', f'receipt:{oid}:{unique}')
 
     def approve_order(self, actor, oid):
         with self.db.tx():
@@ -420,9 +448,11 @@ class Shop:
                 raise ShopError('رسید قبلاً بررسی شده است.')
             self.db.run("UPDATE receipt_history SET outcome='rejected' WHERE unique_id=?", order['receipt_unique'])
             # Keep both the order and stock pending the customer's correction.
-            self.db.run("UPDATE orders SET status='awaiting_receipt',receipt=NULL,receipt_unique=NULL,reason=?,expires_at=? WHERE id=?", reason, max(order['expires_at'],now()+600) if part else now()+600, oid)
+            current = now()
+            deadline = max(order['expires_at'], current + 600) if part else current + 600
+            self.db.run("UPDATE orders SET status='awaiting_receipt',receipt=NULL,receipt_unique=NULL,reason=?,expires_at=? WHERE id=?", reason, deadline, oid)
             self.audit(actor, 'reject_receipt', oid, reason)
-            self.notify(order['user_id'], f'❌ رسید سفارش #{oid} تأیید نشد: {reason}\n۱۰ دقیقه برای ارسال رسید صحیح فرصت دارید. اگر واریز کرده‌اید با پشتیبان تماس بگیرید.', f'reject-order:{oid}:{token_hex(8)}')
+            self.notify(order['user_id'], f'❌ رسید سفارش #{oid} تأیید نشد: {reason}\nمهلت ارسال رسید صحیح تا {receipt_deadline(deadline)} است. /order_{oid} اگر واریز کرده‌اید با پشتیبان تماس بگیرید.', f'reject-order:{oid}:{token_hex(8)}')
 
     def new_deposit(self, uid, amount):
         user = self.user(uid)
@@ -509,7 +539,9 @@ class Shop:
             if count >= needed:
                 self.db.run('UPDATE order_lines SET fulfilled=1 WHERE id=?', line['id'])
             if not self.db.one('SELECT 1 FROM order_lines WHERE order_id=? AND fulfilled=0', line['order_id']):
-                self.db.run("UPDATE orders SET status='completed' WHERE id=? AND status='paid'", line['order_id'])
+                if self.db.run("UPDATE orders SET status='completed' WHERE id=? AND status='paid'", line['order_id']).rowcount:
+                    import reports
+                    reports.enqueue(self.db,'order',line['order_id'])
 
 
     def refund(self, actor, oid, method, amount, reason):

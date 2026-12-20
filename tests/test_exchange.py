@@ -31,8 +31,11 @@ class Sales(unittest.IsolatedAsyncioTestCase):
         await self.update(callback='ex_wallet:'+ref)
         self.assertEqual(self.s.user(10)['balance'],897,self.texts())
         self.assertEqual(self.d.one('select * from ton_sales')['memo'],'42')
+        self.d.set('sales_channel',-100123)
+        self.d.set('sales_enabled',1)
         payouts.finish(self.s,1,'a'*64,1)
         self.assertEqual(self.status(),'completed')
+        self.assertIn('خرید TON', self.d.one('SELECT body FROM sales_reports')[0])
     def status(self):return self.d.one('select * from orders')['status']
     async def test_topups(self):
         for x in ['1','۰٫۱']:
