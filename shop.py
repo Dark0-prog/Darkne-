@@ -277,7 +277,10 @@ class Shop:
         snapshot = [(x['cart']['id'], x['cart']['qty'], x['cart']['method'], x['price'],
                      x['product']['title'], x['product']['delivery'],
                      x['variant']['title'] if x['variant'] else '', x['answers']) for x in lines]
-        return hashlib.sha256(dumps([snapshot, totals]).encode()).hexdigest()
+        selected = self.db.one('''SELECT c.id,c.updated_at FROM cart_discounts x
+                                  JOIN discount_codes c ON c.id=x.code_id WHERE x.user_id=?''', uid)
+        coupon_state = (selected['id'], selected['updated_at']) if selected else None
+        return hashlib.sha256(dumps([snapshot, totals, coupon_state]).encode()).hexdigest()
 
     def wallet(self, uid, amount, reference, note):
         # Must be called in a transaction. Unique references make financial operations idempotent.
@@ -304,13 +307,31 @@ class Shop:
             lines, totals = self.cart_quote(uid)
             if expected_fingerprint is not None and self.cart_fingerprint(uid) != expected_fingerprint:
                 raise ShopError('سبد یا قیمت‌ها تغییر کرده‌اند؛ سبد را دوباره ببینید و تأیید کنید.')
+            import discounts
+            discount_result = discounts.calculate(self.db, uid, lines, timestamp)
+            subtotal = sum(totals.values())
+            discount_amount = discount_result['discount'] if discount_result else 0
+            if discount_result:
+                for line in lines:
+                    amount = discount_result['allocations'].get(line['cart']['id'], 0)
+                    line['discount_amount'] = amount
+                    totals[line['cart']['method']] -= amount
+            else:
+                for line in lines:
+                    line['discount_amount'] = 0
+            if any(value < 0 for value in totals.values()):
+                raise ShopError('محاسبه تخفیف نامعتبر است؛ سبد را دوباره باز کنید.')
             if totals['card'] and not self.db.setting('card_number'):
                 raise ShopError('شماره کارت فروشگاه هنوز تنظیم نشده است.')
             if totals['wallet'] > user['balance']:
                 raise ShopError('موجودی کیف پول کافی نیست؛ ابتدا شارژ کنید. سبد شما حفظ شده است.')
             status = 'awaiting_receipt' if totals['card'] or totals['ton'] else 'paid'
-            oid = self.db.run('INSERT INTO orders(user_id,status,wallet_amount,card_amount,created_at,expires_at,request_key) VALUES(?,?,?,?,?,?,?)',
-                              uid, status, totals['wallet'], totals['card'], timestamp, timestamp+(1800 if totals['ton'] else 600), request_key).lastrowid
+            coupon_code = discount_result['code']['code'] if discount_result else ''
+            oid = self.db.run('''INSERT INTO orders(user_id,status,wallet_amount,card_amount,created_at,expires_at,request_key,subtotal,discount_amount,discount_code)
+                                 VALUES(?,?,?,?,?,?,?,?,?,?)''',
+                              uid, status, totals['wallet'], totals['card'], timestamp,
+                              timestamp+(1800 if totals['ton'] else 600), request_key, subtotal, discount_amount, coupon_code).lastrowid
+            discounts.reserve_for_order(self.db, uid, oid, discount_result, status)
             if totals['ton']:
                 from ton import Ton
                 inv=Ton(self).issue(uid,totals['ton'],ton_rate,product=True)
@@ -324,8 +345,8 @@ class Shop:
                 title = p['title'] + (f' — {v["title"]}' if v else '')
                 # Preserve form labels along with answers in the order snapshot.
                 answers = [{'label': f['label'], 'value': line['answers'].get(str(f['id']))} for f in self.fields(p['id']) if str(f['id']) in line['answers']]
-                lid = self.db.run('INSERT INTO order_lines(order_id,product_id,variant_id,title,qty,price,method,delivery,answers,stock_counted) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                                  oid, p['id'], item['variant_id'], title, item['qty'], line['price'], item['method'], p['delivery'], dumps(answers), int(count)).lastrowid
+                lid = self.db.run('INSERT INTO order_lines(order_id,product_id,variant_id,title,qty,price,method,delivery,answers,stock_counted,discount_amount) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                                  oid, p['id'], item['variant_id'], title, item['qty'], line['price'], item['method'], p['delivery'], dumps(answers), int(count), line['discount_amount']).lastrowid
                 if count:
                     table = 'variants' if v else 'products'
                     if not self.db.run(f'UPDATE {table} SET stock=stock-? WHERE id=? AND stock>=?', item['qty'], stock_item['id'], item['qty']).rowcount:
@@ -367,6 +388,8 @@ class Shop:
                 if order['wallet_amount']:
                     self.wallet(uid, order['wallet_amount'], f'order-expire:{oid}', f'برگشت خودکار سفارش منقضی {oid}')
                 self.db.run("UPDATE orders SET status='expired' WHERE id=?", oid)
+                import discounts
+                discounts.release_reservation(self.db, oid)
                 message=f'⌛ مهلت سفارش #{oid} تمام شد. رزرو آزاد شد و سهم کسرشده از کیف پول برگشت.'
                 if part:message+=' واریز به‌موقع TON پس از تأیید به کیف پول اضافه می‌شود. از فاکتور، Payment Check را بزنید.'
                 if order['card_amount']:message+=' برای واریز بانکی دیرهنگام، رسید را از صفحه سفارش ارسال کنید.'
@@ -427,6 +450,8 @@ class Shop:
                     self.audit(actor,'approve_order',oid)
                     return
             self.db.run("UPDATE orders SET status='paid',reason='' WHERE id=?", oid)
+            import discounts
+            discounts.mark_used(self.db, oid)
             self.db.run("UPDATE receipt_history SET outcome='approved' WHERE unique_id=?", order['receipt_unique'])
             self.queue_auto(oid)
             self.audit(actor, 'approve_order', oid)
@@ -579,6 +604,12 @@ class Shop:
                 self.db.run("UPDATE inventory SET status='available',line_id=NULL WHERE status='reserved' AND line_id IN (SELECT id FROM order_lines WHERE order_id=?)", oid)
             self.db.run("DELETE FROM deliveries WHERE status='pending' AND line_id IN (SELECT id FROM order_lines WHERE order_id=?)", oid)
             self.db.run("UPDATE orders SET status='refunded',refund_method=?,refunded_amount=?,reason=? WHERE id=?", method, amount, reason, oid)
+            import discounts
+            if order['status'] in ('paid','completed'):
+                discounts.mark_used(self.db, oid)
+            else:
+                # A reservation is consumed only after payment is confirmed.
+                discounts.release_reservation(self.db, oid)
             self.audit(actor, 'refund_'+method, oid, f'{amount}: {reason}')
             self.notify(order['user_id'], f'↩️ سفارش #{oid} بسته شد. مبلغ بازپرداخت: {amount:,} تومان؛ روش: {"کیف پول" if method == "wallet" else "کارت‌به‌کارت توسط مالک"}. توضیح: {reason}', f'refund:{oid}')
 

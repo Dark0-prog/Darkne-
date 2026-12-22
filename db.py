@@ -73,7 +73,36 @@ CREATE TABLE IF NOT EXISTS orders(
  wallet_amount INTEGER NOT NULL CHECK(wallet_amount>=0), card_amount INTEGER NOT NULL CHECK(card_amount>=0),
  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
  receipt TEXT, receipt_unique TEXT UNIQUE, reason TEXT NOT NULL DEFAULT '', refund_method TEXT,
- refunded_amount INTEGER NOT NULL DEFAULT 0 CHECK(refunded_amount>=0), request_key TEXT NOT NULL UNIQUE);
+ refunded_amount INTEGER NOT NULL DEFAULT 0 CHECK(refunded_amount>=0), request_key TEXT NOT NULL UNIQUE,
+ subtotal INTEGER NOT NULL DEFAULT 0 CHECK(subtotal>=0), discount_amount INTEGER NOT NULL DEFAULT 0 CHECK(discount_amount>=0), discount_code TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS discount_codes(
+ id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+ kind TEXT NOT NULL CHECK(kind IN ('percent','fixed')),
+ value INTEGER NOT NULL CHECK(value>0),
+ min_subtotal INTEGER NOT NULL DEFAULT 0 CHECK(min_subtotal>=0),
+ max_discount INTEGER CHECK(max_discount IS NULL OR max_discount>=0),
+ max_uses INTEGER CHECK(max_uses IS NULL OR max_uses>0),
+ starts_at INTEGER, ends_at INTEGER,
+ active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), scope_all INTEGER NOT NULL DEFAULT 1 CHECK(scope_all IN (0,1)),
+ deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS discount_products(
+ code_id INTEGER NOT NULL REFERENCES discount_codes(id) ON DELETE CASCADE,
+ product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+ PRIMARY KEY(code_id,product_id));
+CREATE TABLE IF NOT EXISTS discount_redemptions(
+ id INTEGER PRIMARY KEY, code_id INTEGER NOT NULL REFERENCES discount_codes(id),
+ user_id INTEGER NOT NULL REFERENCES users(id), order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id),
+ discount_amount INTEGER NOT NULL CHECK(discount_amount>=0),
+ status TEXT NOT NULL CHECK(status IN ('reserved','used','released')),
+ created_at INTEGER NOT NULL, used_at INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS discount_user_once
+ ON discount_redemptions(code_id,user_id) WHERE status IN ('reserved','used');
+CREATE INDEX IF NOT EXISTS discount_capacity ON discount_redemptions(code_id,status);
+CREATE TABLE IF NOT EXISTS cart_discounts(
+ user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ code_id INTEGER NOT NULL REFERENCES discount_codes(id) ON DELETE CASCADE,
+ applied_at INTEGER NOT NULL);
+
 DROP INDEX IF EXISTS one_open_checkout;
 CREATE TABLE IF NOT EXISTS ton_parts(
  oid INTEGER PRIMARY KEY REFERENCES orders(id), code INTEGER UNIQUE NOT NULL, total INTEGER NOT NULL,
@@ -90,7 +119,7 @@ CREATE TABLE IF NOT EXISTS order_lines(
  id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
  variant_id INTEGER REFERENCES variants(id), title TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
  price INTEGER NOT NULL, method TEXT NOT NULL, delivery TEXT NOT NULL, answers TEXT NOT NULL,
- stock_counted INTEGER NOT NULL, fulfilled INTEGER NOT NULL DEFAULT 0);
+ stock_counted INTEGER NOT NULL, fulfilled INTEGER NOT NULL DEFAULT 0, discount_amount INTEGER NOT NULL DEFAULT 0 CHECK(discount_amount>=0));
 CREATE TABLE IF NOT EXISTS inventory(
  id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), variant_id INTEGER REFERENCES variants(id),
  payload TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE,
@@ -158,6 +187,11 @@ class DB:
         self.conn.execute('PRAGMA journal_mode=WAL')
         self.conn.execute('PRAGMA busy_timeout=15000')
         self.conn.executescript(SCHEMA)
+        self._ensure_column('discount_codes', 'scope_all', "INTEGER NOT NULL DEFAULT 1")
+        self._ensure_column('orders', 'subtotal', "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column('orders', 'discount_amount', "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column('orders', 'discount_code', "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column('order_lines', 'discount_amount', "INTEGER NOT NULL DEFAULT 0")
         if "'ton'" not in self.one("SELECT sql FROM sqlite_master WHERE name='cart'")[0]:
             with self.tx():
                 self.run('ALTER TABLE cart RENAME TO cart_previous')
@@ -167,6 +201,11 @@ class DB:
 
         if path != ':memory:':
             os.chmod(path, 0o600)
+
+    def _ensure_column(self, table, column, declaration):
+        columns = {row['name'] for row in self.conn.execute(f'PRAGMA table_info({table})')}
+        if column not in columns:
+            self.conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
 
     def run(self, sql, *params):
         return self.conn.execute(sql, params)

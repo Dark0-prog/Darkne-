@@ -311,15 +311,30 @@ class UI:
                     p,v,c=line['product'],line['variant'],line['cart']
                     title=p['title']+((' / '+v['title']) if v else '')
                     text+=f'\n• {esc(title)} × {c["qty"]}: {money(line["price"]*c["qty"])} ({PAYMENTS[c["method"]].removeprefix("فقط ")})'
-                text+=f'\n\n👛 کسر از کیف پول: {money(totals["wallet"])}\n💳 مبلغ واریز: {money(totals["card"])}'
-                if totals['ton']:
+                display_totals = dict(totals)
+                selected = __import__('discounts').get_selected_code(self.d,uid)
+                if selected:
+                    try:
+                        preview = __import__('discounts').calculate(self.d,uid,lines)
+                        if preview:
+                            for line in lines:
+                                display_totals[line['cart']['method']] -= preview['allocations'].get(line['cart']['id'],0)
+                            text+=f'\n\nجمع قبل از تخفیف: {money(sum(totals.values()))}\n🎟 کد تخفیف: <b>{esc(selected["code"])}</b>\nمبلغ تخفیف: {money(preview["discount"])}\nجمع نهایی: {money(sum(display_totals.values()))}'
+                            rows.append([b('❌ حذف کد تخفیف','discount_remove','danger')])
+                    except ShopError as coupon_error:
+                        text+=f'\n\n⚠️ کد تخفیف قابل استفاده نیست: {esc(coupon_error)}'
+                        rows.append([b('❌ حذف کد تخفیف','discount_remove','danger')])
+                else:
+                    rows.append([b('🎟 اعمال کد تخفیف','discount_apply')])
+                text+=f'\n\n👛 کسر از کیف پول: {money(display_totals["wallet"])}\n💳 مبلغ واریز: {money(display_totals["card"])}'
+                if display_totals['ton']:
                     price,_=await exchange.rate(self.d)
-                    nano=(totals['ton']*NANO+price-1)//price
-                    text+=f'\n💎 {ton_amount(nano)} TON معادل {money(totals["ton"])} با نرخ {money(price)}\nاعتبار پیش‌فاکتور یک دقیقه است.'
-                minutes=30 if totals['ton'] else 10
+                    nano=(display_totals['ton']*NANO+price-1)//price
+                    text+=f'\n💎 {ton_amount(nano)} TON معادل {money(display_totals["ton"])} با نرخ {money(price)}\nاعتبار پیش‌فاکتور یک دقیقه است.'
+                minutes=30 if display_totals['ton'] else 10
                 text+=f'\n\nبا ثبت نهایی، موجودی {minutes} دقیقه رزرو و سهم کیف پول کسر می‌شود. تحویل همهٔ اقلام تا تکمیل پرداخت منتظر می‌ماند. پس از ثبت نهایی، لغو فقط با تصمیم مالک است.'
                 key=secrets.token_hex(12)
-                ctx.user_data['ton_quote']=(key,price,now()+60) if totals['ton'] else None
+                ctx.user_data['ton_quote']=(key,price,now()+60) if display_totals['ton'] else None
                 ctx.user_data['checkout_key']=key
                 ctx.user_data['checkout_fingerprint']=self.s.cart_fingerprint(uid)
                 rows.append([b('✅ ثبت سایر محصولات' if requests or premium_items else '✅ ثبت نهایی سفارش',f'checkout:{key}','success')])
@@ -341,6 +356,8 @@ class UI:
         staff=actor!=order['user_id'] and self.s.staff(actor)
         owner=actor==self.s.owner
         text=f'📦 <b>سفارش #{oid}</b>\nمشتری: {order["user_id"]}\nوضعیت: {STATUS[order["status"]]}\n👛 سهم کیف پول: {money(order["wallet_amount"])}\n💳 سهم کارت‌به‌کارت: {money(order["card_amount"])}'
+        if order['discount_amount']:
+            text+=f'\nقیمت قبل از تخفیف: {money(order["subtotal"])}\n🎟 کد تخفیف {esc(order["discount_code"])}: {money(order["discount_amount"])}'
         if order['reason']: text+='\nتوضیح: '+esc(order['reason'])
         rows=[]
         sale=self.d.one('SELECT * FROM ton_sales WHERE oid=?',oid)
@@ -486,6 +503,7 @@ class UI:
             [b('🛠 راه‌اندازی / مرور تنظیمات','setup:0'),b('⚙️ تنظیمات فروشگاه','settings')],
             [b('🗂 دسته‌بندی و محصولات','manage_cat:0')],[b('🪪 فرم ثبت‌نام','fields:0')],
             [b('👥 مشتریان','cases:0'),b('🧑‍💼 ادمین‌ها','admins')],
+            [b('🎟 مدیریت کدهای تخفیف','discounts','success')],
             [b('📊 کانال گزارش فروش','sales')],
             [b('📢 کانال‌های اجباری','channels'),b('📣 پیام همگانی','broadcast')],
             [b('📊 گزارش و بایگانی','report'),b('💾 دریافت بکاپ','backup')]])
@@ -619,6 +637,16 @@ class UI:
             import activation
             return await activation.callback(self,u,ctx,action,args)
         if action.startswith('ex_'): return await exchange.callback(self,u,ctx,action,args)
+        if action=='discounts' or action.startswith('discount_'):
+            import discounts
+            if action=='discount_apply':
+                return await self.ask(u,ctx,'کد تخفیف را وارد کنید:',{'type':'discount_apply'})
+            if action=='discount_remove':
+                discounts.remove_from_cart(self.d,uid)
+                return await self.cart(u,ctx)
+            if action in ('discounts','discount_new','discount_view','discount_toggle','discount_delete','discount_edit'):
+                return await discounts.panel(self,u,ctx,action,args)
+            return await discounts.callback(self,u,ctx,action,args)
         if action=='invite':
             import referrals
             if self.d.setting('ref_on')!='1': raise ShopError('دعوت فعلاً غیرفعال است.')
@@ -1122,6 +1150,9 @@ class UI:
             import activation
             return await activation.receive(self,u,ctx,flow,text)
         if typ.startswith('ex_'): return await exchange.input_flow(self,u,ctx,flow,text)
+        if typ.startswith('discount_'):
+            import discounts
+            return await discounts.receive(self,u,ctx,flow,text)
         owner_flows={'setting','new_category','new_product','edit','new_variant','variant_price','new_field','field_kind','field_required','add_unit','bulk_units','new_admin','admin_username','channel_id','channel_title','channel_url','broadcast','broadcast_confirm','refund_amount','refund_method','refund_reason','refund_confirm','adjust','adjust_confirm'}
         if typ in owner_flows: self.s.owner_only(uid)
         if typ in ('profile','item'):

@@ -146,6 +146,8 @@ class Ton:
                     self.db.run('UPDATE ton_parts SET received=1 WHERE oid=?',oid)
                     if not order['card_amount'] or part['bank_ok']:
                         self.db.run("UPDATE orders SET status='paid',reason='' WHERE id=?",oid)
+                        import discounts
+                        discounts.mark_used(self.db, oid)
                         self.s.queue_auto(oid)
                     self.s.alert(uid,f'✅ پرداخت TON سفارش /order_{oid}',f'ton-order:{oid}')
                     return self.get(uid,code)

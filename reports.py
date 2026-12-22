@@ -52,9 +52,14 @@ def enqueue(d, kind, rid):
     local = datetime.fromtimestamp(now(), timezone(timedelta(hours=3, minutes=30)))
     stamp = jdatetime.datetime.fromgregorian(datetime=local).strftime('%Y/%m/%d • %H:%M:%S')
     price = f'{total:,} تومان' if total is not None else 'ثبت نشده'
+    discount_note = ''
+    if kind == 'order' and row['discount_amount']:
+        discount_note = (f'\n🏷 قیمت قبل از تخفیف: {row["subtotal"]:,} تومان'
+                        f'\n🎟 کد تخفیف {row["discount_code"]}: {row["discount_amount"]:,} تومان')
     text = (f'✅ فروش تکمیل شد | {title} #{rid}\n👤 {name} • {username}\n\n'
             + '\n'.join('▫️ ' + item for item in items)
-            + f'\n\n💰 مبلغ کل خرید‌: {price}\n💳 پرداخت‌: {method}\n🗓 {stamp} به وقت تهران')
+            + discount_note
+            + f'\n\n💰 مبلغ واقعی پرداخت‌شده: {price}\n💳 پرداخت‌: {method}\n🗓 {stamp} به وقت تهران')
     d.run('INSERT OR IGNORE INTO sales_reports(kind,rid,body) VALUES(?,?,?)', kind, rid, text)
 
 
