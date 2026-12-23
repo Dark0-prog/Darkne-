@@ -1,7 +1,9 @@
 """Coupon engine and Telegram UI for product-store discounts."""
 from __future__ import annotations
 
+import html
 import re
+import unicodedata
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -11,11 +13,13 @@ from db import now
 from shop import ShopError, number
 
 TEHRAN = ZoneInfo("Asia/Tehran")
-PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
+PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
 def normalize_code(value):
-    value = str(value or "").strip().translate(PERSIAN_DIGITS).upper()
+    # Codes copied from Telegram posts often carry invisible marks (RLM/LRM/ZWNJ/ZWSP) or NBSP.
+    value = "".join(ch for ch in str(value or "") if unicodedata.category(ch) != "Cf")
+    value = value.replace("\u00a0", " ").strip().translate(PERSIAN_DIGITS).upper()
     if not re.fullmatch(r"[A-Z0-9_-]{3,32}", value):
         raise ShopError("کد باید ۳ تا ۳۲ نویسه و شامل حروف انگلیسی، عدد، خط تیره یا زیرخط باشد.")
     return value
@@ -193,7 +197,7 @@ async def panel(ui, u, ctx, action, args):
         if not c: raise ShopError("کد تخفیف پیدا نشد.")
         count = d.one("SELECT count(*) FROM discount_redemptions WHERE code_id=? AND status IN ('reserved','used')",cid)[0]
         scope = d.all("SELECT p.title FROM discount_products x JOIN products p ON p.id=x.product_id WHERE x.code_id=? ORDER BY p.title",cid)
-        scope_text = "همه محصولات" if c['scope_all'] else ("، ".join(x['title'] for x in scope) or "هیچ محصولی")
+        scope_text = "همه محصولات" if c['scope_all'] else ("، ".join(html.escape(x['title']) for x in scope) or "هیچ محصولی")
         typ = "درصدی" if c['kind']=="percent" else "مبلغ ثابت"
         max_discount = "بدون سقف" if c['max_discount'] is None else f"{c['max_discount']:,} تومان"
         max_uses = "نامحدود" if c['max_uses'] is None else str(c['max_uses'])
@@ -213,7 +217,8 @@ async def panel(ui, u, ctx, action, args):
         return await panel(ui,u,ctx,"discount_view",[str(cid)])
     if action == "discount_delete":
         cid = int(args[0])
-        d.run("UPDATE discount_codes SET active=0,deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL",now(),now(),cid)
+        # `code` is UNIQUE across soft-deleted rows too, so tag the old row to free the name.
+        d.run("UPDATE discount_codes SET active=0,deleted_at=?,updated_at=?,code=code||'~'||id WHERE id=? AND deleted_at IS NULL",now(),now(),cid)
         d.run("DELETE FROM cart_discounts WHERE code_id=?",cid)
         return await panel(ui,u,ctx,"discounts",[])
     if action == "discount_edit":
@@ -247,7 +252,7 @@ async def _wizard_step(ui,u,ctx):
     if stage=="max":
         return await ui.ask(u,ctx,"حداکثر مبلغ تخفیف را به تومان وارد کنید (صفر یعنی بدون سقف):",flow,optional=True)
     if stage=="uses":
-        return await ui.ask(u,ctx,"حداکثر تعداد کل مصرف را وارد کنید (عدد صحیح مثبت؛ در ویرایش برای حفظ مقدار فعلی رد کنید):",flow,optional=bool(ctx.user_data.get('discount_edit_id')))
+        return await ui.ask(u,ctx,"حداکثر تعداد کل مصرف را وارد کنید (عدد صحیح مثبت). صفر = نامحدود. «رد کردن» در ساخت کد یعنی نامحدود و در ویرایش یعنی حفظ مقدار فعلی:",flow,optional=True)
     if stage=="scope":
         return await ui.show(u,"دامنه کد تخفیف را انتخاب کنید:",[[_b("تمام محصولات","discount_scope:all")],[_b("محصولات انتخابی","discount_scope:selected")]])
     if stage=="products":
@@ -307,9 +312,15 @@ def _summary(v):
             f"محصولات: {scope}\nزمان‌ها به وقت تهران هستند.")
 
 
+def _require_wizard(flow):
+    if flow.get("type") != "discount_value_input" or not isinstance(flow.get("values"), dict):
+        raise ShopError("این مرحله منقضی شده است. از «مدیریت کدهای تخفیف» دوباره شروع کنید.")
+
+
 async def callback(ui,u,ctx,action,args):
     ui.s.owner_only(u.effective_user.id)
     flow=ctx.user_data.get("flow",{})
+    _require_wizard(flow)
     if action=="discount_kind":
         flow['values']['kind']=args[0]; flow['stage']='value'; ctx.user_data['flow']=flow
         return await _wizard_step(ui,u,ctx)
@@ -371,6 +382,7 @@ async def callback(ui,u,ctx,action,args):
                 raise ShopError("تاریخ پایان نمی‌تواند قبل از تاریخ شروع باشد. تاریخ پایان را دوباره انتخاب کنید.")
         return await _wizard_step(ui,u,ctx)
     if action=="discount_save":
+        if flow.get("stage") != "confirm": raise ShopError("ابتدا همهٔ مراحل ساخت کد را کامل کنید.")
         vals=flow.get('values',{})
         _validate_values(vals)
         edit_id=ctx.user_data.get('discount_edit_id')
@@ -426,7 +438,7 @@ async def receive(ui,u,ctx,flow,text):
     typ=flow['type']
     if typ=="discount_apply":
         lines,_=ui.s.cart_quote(uid)
-        result=apply_to_cart(ui.d,uid,text,lines)
+        apply_to_cart(ui.d,uid,text,lines)
         ctx.user_data.pop('flow',None)
         return await ui.cart(u,ctx)
     ui.s.owner_only(uid)
@@ -441,27 +453,32 @@ async def receive(ui,u,ctx,flow,text):
             vals['code']=normalize_code(text); flow['stage']='kind'
         elif stage=="value":
             if n is None or n<=0: raise ShopError("مقدار تخفیف باید مثبت باشد.")
+            if vals.get('kind')=='percent' and n>100: raise ShopError("درصد تخفیف باید بین ۱ تا ۱۰۰ باشد.")
+            if n>10**12: raise ShopError("مقدار تخفیف بیش از حد بزرگ است.")
             vals['value']=n; flow['stage']='min'
         elif stage=="min":
             if n is None and ctx.user_data.get('discount_edit_id'):
                 pass
-            elif n is None or n<0:
+            elif n is None or n<0 or n>10**12:
                 raise ShopError("حداقل خرید نامعتبر است.")
             else:
                 vals['min_subtotal']=n
             flow['stage']='max'
         elif stage=="max":
-            if n is not None and n<0: raise ShopError("حداکثر تخفیف نامعتبر است.")
+            if n is not None and (n<0 or n>10**12): raise ShopError("حداکثر تخفیف نامعتبر است.")
             if n is not None:
                 vals['max_discount']=n or None
             elif not ctx.user_data.get('discount_edit_id'):
                 vals['max_discount']=None
             flow['stage']='uses'
         elif stage=="uses":
-            if n is None and ctx.user_data.get('discount_edit_id'):
-                pass
-            elif n is None or n<1:
-                raise ShopError("سقف کل مصرف باید عدد صحیح مثبت باشد.")
+            if n is None:
+                if not ctx.user_data.get('discount_edit_id'):
+                    vals['max_uses']=None          # create + skip = unlimited
+            elif n==0:
+                vals['max_uses']=None              # 0 = unlimited
+            elif n<0 or n>10**9:
+                raise ShopError("سقف کل مصرف باید صفر (نامحدود) یا عدد صحیح مثبت باشد.")
             else:
                 vals['max_uses']=n
             flow['stage']='scope'

@@ -187,7 +187,15 @@ class DB:
         self.conn.execute('PRAGMA journal_mode=WAL')
         self.conn.execute('PRAGMA busy_timeout=15000')
         self.conn.executescript(SCHEMA)
-        self._ensure_column('discount_codes', 'scope_all', "INTEGER NOT NULL DEFAULT 1")
+        # Databases created by earlier discount prototypes may lack some of these columns.
+        for column, declaration in (('min_subtotal', 'INTEGER NOT NULL DEFAULT 0'), ('max_discount', 'INTEGER'),
+                                    ('max_uses', 'INTEGER'), ('starts_at', 'INTEGER'), ('ends_at', 'INTEGER'),
+                                    ('active', 'INTEGER NOT NULL DEFAULT 1'), ('scope_all', 'INTEGER NOT NULL DEFAULT 1'),
+                                    ('deleted_at', 'INTEGER'), ('created_at', 'INTEGER NOT NULL DEFAULT 0'),
+                                    ('updated_at', 'INTEGER NOT NULL DEFAULT 0')):
+            self._ensure_column('discount_codes', column, declaration)
+        # Soft-deleted codes used to keep their name and blocked re-creating the same code (UNIQUE).
+        self.conn.execute("UPDATE discount_codes SET code=code||'~'||id WHERE deleted_at IS NOT NULL AND instr(code,'~')=0")
         self._ensure_column('orders', 'subtotal', "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column('orders', 'discount_amount', "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column('orders', 'discount_code', "TEXT NOT NULL DEFAULT ''")
